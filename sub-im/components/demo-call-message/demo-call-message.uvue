@@ -1,0 +1,99 @@
+<template>
+	<view
+		v-if="record != null"
+		:class="['call-bubble', 'em-bubble', message.self ? 'em-bubble--self' : '']"
+		:hover-class="clickable ? 'call-bubble--active' : 'none'"
+		@touchstart="onTouchStart"
+		@click="onTap"
+	>
+		<EmIcon
+			:name="iconName"
+			:size="18"
+			:color="iconColor"
+			custom-style="margin-right: 6px; flex-shrink: 0;"
+		/>
+		<text :class="['call-bubble__text', message.self ? 'call-bubble__text--self' : '']">{{ displayText }}</text>
+	</view>
+	<view
+		v-else
+		:class="['call-bubble', 'em-bubble', message.self ? 'em-bubble--self' : '']"
+	>
+		<text :class="['call-bubble__text', message.self ? 'call-bubble__text--self' : '']">{{ fallbackText }}</text>
+	</view>
+</template>
+
+<script setup>
+	import { computed } from 'vue'
+	import EmIcon from '@/uni_modules/easemob-uikit-uni/components/em-icon/em-icon.vue'
+	import type { EmIconName } from '@/uni_modules/easemob-uikit-uni/components/em-icon/em-icons'
+	import { MESSAGE_TYPE, useLocale } from '@/uni_modules/easemob-uikit-uni/libs'
+	import type { EmMessageItem } from '@/uni_modules/easemob-uikit-uni/libs'
+	import { useLongPressClickGuard } from '@/uni_modules/easemob-uikit-uni/libs/use/useLongPressClickGuard'
+	import { formatCallRecordText, parseCallRecord } from '@/common/call-record'
+	import type { CallRecordMedia } from '@/common/call-record'
+
+	interface Props {
+		message: EmMessageItem
+		clickable?: boolean
+	}
+
+	const props = withDefaults(defineProps<Props>(), {
+		clickable: false
+	})
+
+	const emit = defineEmits<{
+		(e: 'redial', media: CallRecordMedia): void
+	}>()
+
+	defineOptions({ styleIsolation: 'app-and-page', virtualHost: true })
+
+	const { t } = useLocale()
+	const { onTouchStart, shouldSkipClick } = useLongPressClickGuard()
+
+	const record = computed(() => parseCallRecord(props.message))
+
+	const iconName = computed<EmIconName>(() => (record.value?.media === 'video' ? 'video' : 'phone'))
+
+	const iconColor = computed(() =>
+		props.message.self ? 'var(--em-bubble-text-self)' : 'var(--em-bubble-text-other)'
+	)
+
+	const displayText = computed(() => formatCallRecordText(props.message, t))
+
+	const fallbackText = computed(() =>
+		props.message.type === MESSAGE_TYPE.CUSTOM ? t('message.custom') : t('message.unsupported')
+	)
+
+	function onTap(): void {
+		if (shouldSkipClick()) return
+		if (!props.clickable || record.value == null) return
+		emit('redial', record.value.media)
+	}
+</script>
+
+<style>
+	@import '@/uni_modules/easemob-uikit-uni/libs/style/variables.css';
+	@import '@/uni_modules/easemob-uikit-uni/libs/style/bubble.css';
+
+	.call-bubble {
+		display: flex;
+		flex-direction: row;
+		align-items: center;
+		padding: var(--em-bubble-padding-y) var(--em-bubble-padding-x);
+		max-width: 100%;
+	}
+
+	.call-bubble--active {
+		opacity: 0.78;
+	}
+
+	.call-bubble__text {
+		font-size: var(--em-font-size-15);
+		line-height: 23px;
+		color: var(--em-bubble-text-other);
+	}
+
+	.call-bubble__text--self {
+		color: var(--em-bubble-text-self);
+	}
+</style>

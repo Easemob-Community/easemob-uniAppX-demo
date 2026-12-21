@@ -1,0 +1,82 @@
+{
+  "id": "em-agora-rtc-uts-x",
+  "name": "em-agora-rtc-uts-x",
+  "displayName": "环信 Agora RTC（uni-app x）",
+  "version": "1.1.1",
+  "description": "环信 Agora RTC 4.x UTS 插件，支持 uni-app x 标准模式与蒸汽模式",
+  "license": "MIT",
+  "author": "Easemob",
+  "types": "index.d.ts",
+  "keywords": [
+    "easemob",
+    "agora",
+    "rtc音视频",
+    "uni-app-x",
+    "uts"
+  ],
+  "repository": "https://github.com/Easemob-Community/easemob-agora-UniApp-demo",
+  "engines": {
+    "HBuilderX": "^5.34",
+    "uni-app-x": "^5.34",
+    "uni-app": ""
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": [],
+    "platforms": {
+      "client": {
+        "uni-app": {},
+        "uni-app-x": {
+          "app": {
+            "android": {
+              "minVersion": "21",
+              "extVersion": "1.1.1"
+            },
+            "ios": {
+              "minVersion": "16",
+              "extVersion": "1.1.1"
+            },
+            "harmony": "x"
+          },
+          "mp": {
+            "weixin": "x",
+            "alipay": "x"
+          },
+          "web": {
+            "chrome": "x",
+            "safari": "x"
+          }
+        }
+      },
+      "cloud": {
+        "aliyun": "x",
+        "tcb": "x",
+        "alipay": "x"
+      }
+    }
+  },
+  "dcloudext": {
+    "type": "uts",
+    "sale": {
+      "regular": {
+        "price": "0.00"
+      },
+      "sourcecode": {
+        "price": "0.00"
+      }
+    },
+    "contact": {
+      "qq": "1206674150"
+    },
+    "declaration": {
+      "ads": "无",
+      "data": "摄像头画面、麦克风音频（仅通话期间实时采集并通过 Agora RTC 传输，不落地存储）\nAgora RTC 网关，由 SDK 按就近接入动态调度，主要为 *.agora.io（海外）、*.agoraio.cn（国内）及其音视频传输节点；插件自身不内置固定服务器",
+      "permissions": "【Android】\nandroid.permission.INTERNET —— 音视频通话的网络连接（安装即授予）\nandroid.permission.ACCESS_NETWORK_STATE —— 检测网络状态，弱网提示与重连（安装即授予）\nandroid.permission.ACCESS_WIFI_STATE —— 识别 Wi-Fi 网络类型，优化音视频传输（安装即授予）\nandroid.permission.CAMERA —— 视频通话采集摄像头画面（运行时申请）\nandroid.permission.RECORD_AUDIO —— 语音/视频通话采集麦克风音频（运行时申请）\nandroid.permission.MODIFY_AUDIO_SETTINGS —— 通话中切换扬声器/听筒、调节音频路由（安装即授予）\nandroid.permission.BLUETOOTH —— Android 11 及以下连接蓝牙耳机，作为可选音频路由（安装即授予）\nandroid.permission.BLUETOOTH_CONNECT —— Android 12 及以上连接蓝牙耳机，作为可选音频路由（运行时申请，拒绝不影响通话）\n\n【iOS】\nNSCameraUsageDescription —— 需要使用摄像头进行视频通话\nNSMicrophoneUsageDescription —— 需要使用麦克风进行语音通话"
+    },
+    "npmurl": "",
+    "vapor": "√",
+    "darkmode": "x",
+    "i18n": "x",
+    "widescreen": "x"
+  }
+}

@@ -532,6 +532,18 @@ class EmKitImpl {
     this.chat.insertLocalNotice(conversationId, chatType, text)
   }
 
+  // 本地自定义消息（不发服务端）：支持指定发送方 from，供被叫侧通话记录等即时上屏并按 callId 与漫游去重
+  insertLocalCustom(
+    conversationId: string,
+    chatType: ConversationTypeValue,
+    from: string,
+    event: string,
+    params?: Record<string, string>,
+    ext?: Record<string, unknown>
+  ): EmMessageItem | null {
+    return this.chat.insertLocalCustom(conversationId, chatType, from, event, params, ext)
+  }
+
   // 群系统通知（本地灰条，不发服务端）：建群成功等本地链路插通知的入口
   insertGroupNotice(groupId: string, text: string): void {
     this.chat.insertGroupNotice(groupId, text)

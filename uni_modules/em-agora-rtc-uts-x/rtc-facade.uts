@@ -1,0 +1,633 @@
+/**
+ * RTC 公共 UTS Facade。
+ *
+ * 负责参数校验、原生返回码检查、Promise 封装、多监听事件分发、Engine 操作串行化、
+ * owner 隔离和真实入房等待。原生低层 API 仍可从插件根模块直接使用。
+ */
+import {
+  setEventListener as nativeSetEventListener,
+  requestPermissions as nativeRequestPermissions,
+  createRtcEngine,
+  destroyRtcEngine,
+  joinChannel as nativeJoinChannel,
+  leaveChannel as nativeLeaveChannel,
+  enableVideo,
+  startPreview as nativeStartPreview,
+  stopPreview as nativeStopPreview,
+  enableLocalAudio as nativeEnableLocalAudio,
+  enableLocalVideo as nativeEnableLocalVideo,
+  muteLocalAudioStream,
+  muteLocalVideoStream,
+  switchCamera as nativeSwitchCamera,
+  setEnableSpeakerphone,
+  JoinChannelOptions,
+  PermissionOptions
+} from '@/uni_modules/em-agora-rtc-uts-x'
+import { RTC_CONNECTION_STATE, RTC_ERROR_CATEGORY, RTC_EVENT } from './rtc-constants.uts'
+import {
+  RtcError,
+  createConnectionError,
+  createNativeError,
+  normalizeRtcError,
+  rtcErrorMessage
+} from './rtc-errors.uts'
+import { RtcEventBus, RtcEventListener, RtcUnsubscribe } from './event-bus.uts'
+import { rtcLogger, traceRtcApi } from './rtc-logger.uts'
+
+const JOIN_TIMEOUT_MS = 15000
+const VIDEO_ENCODER_FRAME_RATES = [1, 7, 10, 15, 24, 30, 60]
+const VIDEO_ORIENTATION_MODES = ['adaptive', 'portrait', 'landscape']
+
+type JoinSuccessListener = (data : UTSJSONObject) => void
+type JoinFailureListener = (error : RtcError) => void
+
+class JoinAttempt {
+  options : JoinChannelOptions
+  owner : UTSJSONObject | null
+  submitted : boolean = false
+  settled : boolean = false
+  timer : number = -1
+  result : UTSJSONObject | null = null
+  error : RtcError | null = null
+  private successListeners = [] as JoinSuccessListener[]
+  private failureListeners = [] as JoinFailureListener[]
+
+  constructor(options : JoinChannelOptions, owner : UTSJSONObject | null) {
+    this.options = options
+    this.owner = owner
+  }
+
+  onSettled(onSuccess : JoinSuccessListener, onFailure : JoinFailureListener) : void {
+    if (this.settled) {
+      if (this.error != null) onFailure(this.error)
+      else if (this.result != null) onSuccess(this.result)
+      return
+    }
+    this.successListeners.push(onSuccess)
+    this.failureListeners.push(onFailure)
+  }
+
+  notifySuccess(data : UTSJSONObject) : void {
+    this.result = data
+    this.successListeners.forEach((listener : JoinSuccessListener) => listener(data))
+    this.successListeners = []
+    this.failureListeners = []
+  }
+
+  notifyFailure(error : RtcError) : void {
+    this.error = error
+    this.failureListeners.forEach((listener : JoinFailureListener) => listener(error))
+    this.successListeners = []
+    this.failureListeners = []
+  }
+}
+
+class NativeLeaveRequest {}
+
+let initialized = false
+let currentAppId = ''
+let activeJoinAttempt : JoinAttempt | null = null
+let engineOwner : UTSJSONObject | null = null
+const nativeLeaveRequests = [] as NativeLeaveRequest[]
+const eventBus = new RtcEventBus()
+let operationQueue = new Promise<number>((resolve, reject) => resolve(0))
+
+function resolvedVoid() : Promise<void> {
+  return new Promise<void>((resolve, reject) => resolve())
+}
+
+function rejected<T>(error : Error) : Promise<T> {
+  return new Promise<T>((resolve, reject) => reject(error))
+}
+
+/** 将同步参数/状态异常统一转换为 Promise reject。 */
+function runAsync<T>(operation : () => Promise<T>) : Promise<T> {
+  try {
+    return operation()
+  } catch (error) {
+    return rejected<T>(error as Error)
+  }
+}
+
+/** 所有 Engine 操作进入同一队列，失败不会阻塞后续操作。 */
+function enqueue(operation : () => void) : Promise<void> {
+  const result = operationQueue.then((value : number) : void => operation())
+  operationQueue = result.then((): number => 0, (error : Error): number => 0)
+  return result
+}
+
+function clearJoinTimer(attempt : JoinAttempt) : void {
+  if (attempt.timer >= 0) {
+    clearTimeout(attempt.timer)
+    attempt.timer = -1
+  }
+}
+
+function readNumber(data : UTSJSONObject, key : string) : number {
+  const value = data[key]
+  if (value == null) return 0
+  const parsed = parseInt(value.toString())
+  return isNaN(parsed) ? 0 : parsed
+}
+
+function readString(data : UTSJSONObject, key : string) : string {
+  const value = data[key]
+  return value == null ? '' : value.toString()
+}
+
+function dispatch(event : string, data : UTSJSONObject) : void {
+  rtcLogger.debug(`NATIVE EVENT ${event}`, data)
+  routeJoinEvent(event, data)
+  eventBus.dispatch(event, data)
+}
+
+nativeSetEventListener(dispatch)
+
+/** 订阅事件并返回幂等退订函数；宿主销毁时必须退订。 */
+export function on(event : string, callback : RtcEventListener) : RtcUnsubscribe {
+  rtcLogger.debug('API on', { event } as UTSJSONObject)
+  return eventBus.on(event, callback)
+}
+
+/** 移除指定回调；省略 callback 时清除该事件的全部订阅。 */
+export function off(event : string, callback : RtcEventListener | null = null) : void {
+  rtcLogger.debug('API off', { event, scoped: callback != null } as UTSJSONObject)
+  eventBus.off(event, callback)
+}
+
+export function requestPermissions(options : PermissionOptions = {} as PermissionOptions) : Promise<boolean> {
+  return runAsync<boolean>(() => {
+    const audio = options.audio ?? true
+    const video = options.video ?? true
+    return traceRtcApi<boolean>('requestPermissions', { audio, video } as UTSJSONObject, () => {
+      if (!audio && !video) return new Promise<boolean>((resolve, reject) => resolve(true))
+      return new Promise<boolean>((resolve, reject) => {
+        nativeRequestPermissions({ audio, video } as PermissionOptions, resolve)
+      })
+    })
+  })
+}
+
+export function requestPermissionsOrThrow(options : PermissionOptions = {} as PermissionOptions) : Promise<void> {
+  return requestPermissions(options).then((granted : boolean) : void => {
+    if (!granted) {
+      throw new RtcError('摄像头或麦克风权限未授权，请在系统设置中允许后重试', {
+        category: RTC_ERROR_CATEGORY.PERMISSION,
+        operation: 'requestPermissions'
+      })
+    }
+  })
+}
+
+/** 打开 App 系统权限设置页。 */
+export function openPermissionSettings() : Promise<void> {
+  return runAsync<void>(() => traceRtcApi<void>('openPermissionSettings', null, () => {
+    return new Promise<void>((resolve, reject) => {
+      uni.openAppAuthorizeSetting({
+        success: (res) => resolve(),
+        fail: (error) => reject(new RtcError('无法打开系统权限设置', {
+          category: RTC_ERROR_CATEGORY.STATE,
+          operation: 'openPermissionSettings',
+          userMessage: error.errMsg
+        }))
+      })
+    })
+  }))
+}
+
+function checkResult(code : number, operation : string) : void {
+  if (code != 0) throw createNativeError(code, operation)
+}
+
+function cancelJoinForTakeover() : void {
+  const attempt = activeJoinAttempt
+  if (attempt == null) return
+  failJoinAttempt(attempt, new RtcError('入房操作已因 Engine 所有权变更而取消', {
+    category: RTC_ERROR_CATEGORY.CANCELLED,
+    operation: 'joinChannel'
+  }))
+  // 旧 owner 已无权调用公开 leave，接管方必须清理旧 attempt 的迟到连接。
+  if (attempt.submitted) invokeNativeLeave()
+}
+
+/** 创建或复用 Engine；更换 App ID 前必须先 await destroy()。 */
+export function initialize(appId : string, owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => {
+    const normalizedAppId = appId.trim()
+    if (normalizedAppId.length == 0) {
+      throw new RtcError('App ID 不能为空', { category: RTC_ERROR_CATEGORY.PARAMETER })
+    }
+    return traceRtcApi<void>('initialize', {
+      appId: normalizedAppId,
+      hasOwner: owner != null
+    } as UTSJSONObject, () => enqueue(() => {
+      if (initialized && currentAppId != normalizedAppId) {
+        throw new RtcError('App ID 已变更，请先调用 destroy()', {
+          category: RTC_ERROR_CATEGORY.STATE
+        })
+      }
+      checkResult(createRtcEngine(normalizedAppId), 'initialize')
+      initialized = true
+      currentAppId = normalizedAppId
+      if (owner != null) {
+        const ownershipChanged = engineOwner !== owner
+        engineOwner = owner
+        if (ownershipChanged) cancelJoinForTakeover()
+      }
+    }))
+  })
+}
+
+/** 省略 owner 时保持无条件允许的旧语义。 */
+export function isEngineOwner(owner : UTSJSONObject | null = null) : boolean {
+  return owner == null || engineOwner == null || engineOwner === owner
+}
+
+function requireEngine(owner : UTSJSONObject | null) : void {
+  if (!initialized) {
+    throw new RtcError('请先调用 initialize(appId)', {
+      category: RTC_ERROR_CATEGORY.STATE,
+      code: -1001
+    })
+  }
+  if (!isEngineOwner(owner)) {
+    throw new RtcError('RTC Engine 已被其他通话接管', {
+      category: RTC_ERROR_CATEGORY.STATE,
+      code: -1003
+    })
+  }
+}
+
+function normalizeVideoEncoderValue(value : number | null, defaultValue : number, field : string) : number {
+  const normalized = value ?? defaultValue
+  if (isNaN(normalized) || Math.floor(normalized) != normalized || normalized <= 0) {
+    throw new RtcError(`${field} 必须是正整数`, {
+      category: RTC_ERROR_CATEGORY.PARAMETER,
+      operation: 'joinChannel'
+    })
+  }
+  return normalized
+}
+
+function normalizeVideoFrameRate(value : number | null) : number {
+  const normalized = value ?? 24
+  if (VIDEO_ENCODER_FRAME_RATES.indexOf(normalized) < 0) {
+    throw new RtcError('videoEncoderFrameRate 仅支持 1、7、10、15、24、30、60', {
+      category: RTC_ERROR_CATEGORY.PARAMETER,
+      operation: 'joinChannel'
+    })
+  }
+  return normalized
+}
+
+function normalizeVideoOrientationMode(value : string | null) : string {
+  const normalized = (value ?? 'adaptive').trim().toLowerCase()
+  if (VIDEO_ORIENTATION_MODES.indexOf(normalized) < 0) {
+    throw new RtcError('videoOrientationMode 仅支持 adaptive、portrait、landscape', {
+      category: RTC_ERROR_CATEGORY.PARAMETER,
+      operation: 'joinChannel'
+    })
+  }
+  return normalized
+}
+
+function normalizeJoinOptions(options : JoinChannelOptions) : JoinChannelOptions {
+  if (options.channelName.trim().length == 0) {
+    throw new RtcError('频道名不能为空', { category: RTC_ERROR_CATEGORY.PARAMETER })
+  }
+  const uid = options.uid
+  if (isNaN(uid) || Math.floor(uid) != uid || uid < 0 || uid > 2147483647) {
+    throw new RtcError('uid 必须是 0 到 2147483647 的整数', {
+      category: RTC_ERROR_CATEGORY.PARAMETER
+    })
+  }
+  return {
+    channelName: options.channelName.trim(),
+    token: options.token ?? '',
+    uid,
+    publishAudio: options.publishAudio ?? true,
+    publishVideo: options.publishVideo ?? true,
+    autoSubscribeAudio: options.autoSubscribeAudio ?? true,
+    autoSubscribeVideo: options.autoSubscribeVideo ?? true,
+    videoEncoderWidth: normalizeVideoEncoderValue(options.videoEncoderWidth ?? null, 960, 'videoEncoderWidth'),
+    videoEncoderHeight: normalizeVideoEncoderValue(options.videoEncoderHeight ?? null, 540, 'videoEncoderHeight'),
+    videoEncoderFrameRate: normalizeVideoFrameRate(options.videoEncoderFrameRate ?? null),
+    videoOrientationMode: normalizeVideoOrientationMode(options.videoOrientationMode ?? null)
+  } as JoinChannelOptions
+}
+
+function joinOptionsDetails(options : JoinChannelOptions) : UTSJSONObject {
+  return {
+    channelName: options.channelName,
+    token: options.token ?? '',
+    uid: options.uid,
+    publishAudio: options.publishAudio ?? true,
+    publishVideo: options.publishVideo ?? true,
+    autoSubscribeAudio: options.autoSubscribeAudio ?? true,
+    autoSubscribeVideo: options.autoSubscribeVideo ?? true,
+    videoEncoderWidth: options.videoEncoderWidth ?? 960,
+    videoEncoderHeight: options.videoEncoderHeight ?? 540,
+    videoEncoderFrameRate: options.videoEncoderFrameRate ?? 24,
+    videoOrientationMode: options.videoOrientationMode ?? 'adaptive'
+  } as UTSJSONObject
+}
+
+function createJoinAttempt(options : JoinChannelOptions, owner : UTSJSONObject | null) : JoinAttempt {
+  if (activeJoinAttempt != null) {
+    throw new RtcError('已有等待中的入房操作，请先退出或销毁当前通话', {
+      category: RTC_ERROR_CATEGORY.STATE,
+      operation: 'joinChannel'
+    })
+  }
+  const attempt = new JoinAttempt(options, owner)
+  activeJoinAttempt = attempt
+  return attempt
+}
+
+function succeedJoinAttempt(attempt : JoinAttempt, data : UTSJSONObject) : void {
+  if (attempt.settled) return
+  attempt.settled = true
+  clearJoinTimer(attempt)
+  if (activeJoinAttempt === attempt) activeJoinAttempt = null
+  attempt.notifySuccess(data)
+}
+
+function failJoinAttempt(attempt : JoinAttempt, reason : Error, shouldLeave : boolean = false) : void {
+  if (attempt.settled) return
+  const error = normalizeRtcError(reason)
+  attempt.settled = true
+  clearJoinTimer(attempt)
+  if (activeJoinAttempt === attempt) activeJoinAttempt = null
+  // 先排队清理再 reject，确保随后发起的新入房不会越过这次 native leave。
+  if (shouldLeave && attempt.submitted) {
+    requestLeaveChannel(attempt.owner, attempt).catch((cleanupError : Error) : void => {})
+  }
+  attempt.notifyFailure(error)
+}
+
+function matchesJoinSuccess(attempt : JoinAttempt, data : UTSJSONObject) : boolean {
+  if (!attempt.submitted || readString(data, 'channel') != attempt.options.channelName) return false
+  const uid = readNumber(data, 'uid')
+  if (uid < 0) return false
+  // uid=0 表示由原生 SDK 分配，成功后以回调中的实际 uid 为准。
+  return attempt.options.uid == 0 || attempt.options.uid == uid
+}
+
+function routeJoinEvent(event : string, data : UTSJSONObject) : void {
+  if (event == RTC_EVENT.LEAVE_CHANNEL) {
+    // 每次成功提交的原生 leave 只消费一个回调；旧 leave 不得取消新 attempt。
+    if (nativeLeaveRequests.length > 0) {
+      nativeLeaveRequests.shift()
+      return
+    }
+    const current = activeJoinAttempt
+    if (current != null) {
+      failJoinAttempt(current, new RtcError('入房操作已因离开频道而取消', {
+        category: RTC_ERROR_CATEGORY.CANCELLED,
+        operation: 'joinChannel'
+      }))
+    }
+    return
+  }
+  const attempt = activeJoinAttempt
+  if (attempt == null || attempt.settled) return
+  if (event == RTC_EVENT.JOIN_CHANNEL_SUCCESS) {
+    if (matchesJoinSuccess(attempt, data)) succeedJoinAttempt(attempt, data)
+    return
+  }
+  if (event == RTC_EVENT.JOIN_CHANNEL_TIMEOUT) {
+    failJoinAttempt(attempt, new RtcError('加入频道超时，请检查网络或 Token', {
+      category: RTC_ERROR_CATEGORY.TIMEOUT,
+      operation: 'joinChannel',
+      code: readNumber(data, 'timeout')
+    }), true)
+    return
+  }
+  if (event == RTC_EVENT.CONNECTION_STATE_CHANGED && readNumber(data, 'state') == RTC_CONNECTION_STATE.FAILED) {
+    failJoinAttempt(attempt, createConnectionError(data), true)
+    return
+  }
+  if (event == RTC_EVENT.ERROR) {
+    const code = readNumber(data, 'code')
+    if ([101, 109, 110].indexOf(code) >= 0) {
+      failJoinAttempt(attempt, new RtcError(rtcErrorMessage(code), {
+        category: RTC_ERROR_CATEGORY.AUTH,
+        code,
+        operation: 'joinChannel'
+      }), true)
+    }
+  }
+}
+
+function submitJoinAttempt(attempt : JoinAttempt) : Promise<boolean> {
+  let submitted = false
+  return traceRtcApi<boolean>('joinChannel', joinOptionsDetails(attempt.options), () => {
+    return enqueue(() => {
+      // 等待设备操作或退出期间，attempt 可能已取消，不能再提交原生入房。
+      if (attempt.settled || activeJoinAttempt !== attempt) return
+      requireEngine(attempt.owner)
+      // 先标记再调用，兼容原生同步回调；返回非零时立即回滚。
+      attempt.submitted = true
+      try {
+        checkResult(nativeJoinChannel(attempt.options), 'joinChannel')
+      } catch (error) {
+        attempt.submitted = false
+        throw error
+      }
+      submitted = true
+      if (!attempt.settled && activeJoinAttempt === attempt) {
+        attempt.timer = setTimeout(() => {
+          // 已清除但进入任务队列的旧 timeout 仍可能执行，必须校验 attempt 身份。
+          if (activeJoinAttempt !== attempt || attempt.settled || !attempt.submitted) return
+          attempt.timer = -1
+          dispatch(RTC_EVENT.JOIN_CHANNEL_TIMEOUT, { timeout: JOIN_TIMEOUT_MS } as UTSJSONObject)
+        }, JOIN_TIMEOUT_MS)
+      }
+    }).then(() : boolean => submitted)
+  })
+}
+
+function invokeNativeLeave() : void {
+  const request = new NativeLeaveRequest()
+  nativeLeaveRequests.push(request)
+  try {
+    checkResult(nativeLeaveChannel(), 'leaveChannel')
+  } catch (error) {
+    const index = nativeLeaveRequests.indexOf(request)
+    if (index >= 0) nativeLeaveRequests.splice(index, 1)
+    throw error
+  }
+}
+
+function requestLeaveChannel(owner : UTSJSONObject | null, targetAttempt : JoinAttempt | null) : Promise<void> {
+  return traceRtcApi<void>('leaveChannel', { hasOwner: owner != null } as UTSJSONObject, () => {
+    requireEngine(null)
+    // 非持有者不再操作共享 Engine，避免旧页面把新页面的通话退出。
+    if (!isEngineOwner(owner)) return resolvedVoid()
+    if (targetAttempt != null && activeJoinAttempt === targetAttempt) {
+      failJoinAttempt(targetAttempt, new RtcError('入房操作已因退出频道而取消', {
+        category: RTC_ERROR_CATEGORY.CANCELLED,
+        operation: 'joinChannel'
+      }))
+    }
+    return enqueue(() => {
+      requireEngine(null)
+      if (!isEngineOwner(owner)) return
+      invokeNativeLeave()
+    })
+  })
+}
+
+/** Promise 成功只表示原生入房请求已提交；等待真实结果请使用 joinChannelAndWait。 */
+export function joinChannel(options : JoinChannelOptions, owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => {
+    requireEngine(owner)
+    const attempt = createJoinAttempt(normalizeJoinOptions(options), owner)
+    return submitJoinAttempt(attempt).then((submitted : boolean) : void => {
+      if (!submitted) {
+        throw attempt.error ?? new RtcError('入房操作已取消', {
+          category: RTC_ERROR_CATEGORY.CANCELLED,
+          operation: 'joinChannel'
+        })
+      }
+    }, (error : Error) : void => {
+      failJoinAttempt(attempt, error)
+      throw error
+    })
+  })
+}
+
+function waitForAttempt(attempt : JoinAttempt) : Promise<UTSJSONObject> {
+  return new Promise<UTSJSONObject>((resolve, reject) => {
+    attempt.onSettled(resolve, (error : RtcError) => reject(error))
+  })
+}
+
+/**
+ * 提交入房并等待真实 joinChannelSuccess。
+ * 鉴权/连接失败、15 秒超时、主动离开、所有权变化和销毁都会 reject。
+ */
+export function joinChannelAndWait(options : JoinChannelOptions, owner : UTSJSONObject | null = null) : Promise<UTSJSONObject> {
+  return runAsync<UTSJSONObject>(() => {
+    requireEngine(owner)
+    const attempt = createJoinAttempt(normalizeJoinOptions(options), owner)
+    return traceRtcApi<UTSJSONObject>('joinChannelAndWait', joinOptionsDetails(options), () => {
+      return submitJoinAttempt(attempt).then((submitted : boolean) : Promise<UTSJSONObject> => {
+        return waitForAttempt(attempt)
+      }, (error : Error) : Promise<UTSJSONObject> => {
+        failJoinAttempt(attempt, error)
+        return waitForAttempt(attempt)
+      })
+    })
+  })
+}
+
+/** 离开频道，并只取消调用时属于当前 owner 的入房 attempt。 */
+export function leaveChannel(owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => {
+    const attempt = activeJoinAttempt
+    const targetAttempt = attempt != null && (owner == null || attempt.owner == null || attempt.owner === owner) ?
+      attempt :
+      null
+    return requestLeaveChannel(owner, targetAttempt)
+  })
+}
+
+function enqueueEngineCall(operation : string, invoke : () => number, owner : UTSJSONObject | null, details : UTSJSONObject) : Promise<void> {
+  requireEngine(owner)
+  return traceRtcApi<void>(operation, details, () => enqueue(() => {
+    // 等待队列期间所有权可能已经变化，执行原生调用前必须再次检查。
+    requireEngine(owner)
+    checkResult(invoke(), operation)
+  }))
+}
+
+export function startPreview(owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('startPreview', () => {
+    // enableVideo 幂等；未入房本地预览前也必须启用视频模块。
+    const videoResult = enableVideo()
+    return videoResult == 0 ? nativeStartPreview() : videoResult
+  }, owner, { hasOwner: owner != null } as UTSJSONObject))
+}
+
+export function stopPreview(owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('stopPreview', nativeStopPreview, owner,
+    { hasOwner: owner != null } as UTSJSONObject))
+}
+
+export function enableLocalAudio(enabled : boolean, owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('enableLocalAudio', () => nativeEnableLocalAudio(enabled), owner,
+    { enabled, hasOwner: owner != null } as UTSJSONObject))
+}
+
+export function enableLocalVideo(enabled : boolean, owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('enableLocalVideo', () => nativeEnableLocalVideo(enabled), owner,
+    { enabled, hasOwner: owner != null } as UTSJSONObject))
+}
+
+export function muteLocalAudio(muted : boolean, owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('muteLocalAudioStream', () => muteLocalAudioStream(muted), owner,
+    { muted, hasOwner: owner != null } as UTSJSONObject))
+}
+
+export function muteLocalVideo(muted : boolean, owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('muteLocalVideoStream', () => muteLocalVideoStream(muted), owner,
+    { muted, hasOwner: owner != null } as UTSJSONObject))
+}
+
+export function switchCamera(owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('switchCamera', nativeSwitchCamera, owner,
+    { hasOwner: owner != null } as UTSJSONObject))
+}
+
+/** 扬声器与听筒切换；实际路由仍可能受耳机和系统策略影响。 */
+export function setSpeakerphoneEnabled(enabled : boolean, owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => enqueueEngineCall('setEnableSpeakerphone', () => setEnableSpeakerphone(enabled), owner,
+    { enabled, hasOwner: owner != null } as UTSJSONObject))
+}
+
+/** 销毁当前 Engine；旧 owner 的延迟销毁不会影响新 Session。 */
+export function destroy(owner : UTSJSONObject | null = null) : Promise<void> {
+  return runAsync<void>(() => {
+    if (!isEngineOwner(owner)) return resolvedVoid()
+    const attempt = activeJoinAttempt
+    if (attempt != null && (owner == null || attempt.owner == null || attempt.owner === owner)) {
+      failJoinAttempt(attempt, new RtcError('入房操作已因 Engine 销毁而取消', {
+        category: RTC_ERROR_CATEGORY.CANCELLED,
+        operation: 'joinChannel'
+      }))
+    }
+    return traceRtcApi<void>('destroy', { hasOwner: owner != null } as UTSJSONObject, () => enqueue(() => {
+      if (!isEngineOwner(owner)) return
+      try {
+        destroyRtcEngine()
+      } finally {
+        initialized = false
+        currentAppId = ''
+        engineOwner = null
+        nativeSetEventListener(dispatch)
+      }
+    }))
+  })
+}
+
+export { RTC_CONNECTION_STATE, REMOTE_MEDIA_STATE, CALL_STATE, RTC_ERROR_CATEGORY, RTC_EVENT } from './rtc-constants.uts'
+export {
+  RtcError,
+  nativeErrorHint,
+  rtcErrorMessage,
+  connectionErrorMessage,
+  categorizeNativeError,
+  createConnectionError,
+  createNativeError
+} from './rtc-errors.uts'
+export {
+  RTC_LOG_FILE_NAME,
+  RTC_LOG_MAX_BYTES,
+  getRtcLogFilePath,
+  flushRtcLogs,
+  setRtcLoggingEnabled,
+  clearRtcLogs,
+  rtcLogger
+} from './rtc-logger.uts'
+export { RtcEventListener, RtcUnsubscribe } from './event-bus.uts'

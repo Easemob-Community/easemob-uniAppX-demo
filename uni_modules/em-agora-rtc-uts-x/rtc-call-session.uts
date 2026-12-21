@@ -1,0 +1,443 @@
+import {
+  requestPermissionsOrThrow,
+  initialize as rtcInitialize,
+  isEngineOwner,
+  joinChannelAndWait,
+  leaveChannel as rtcLeaveChannel,
+  startPreview as rtcStartPreview,
+  stopPreview as rtcStopPreview,
+  enableLocalAudio as rtcEnableLocalAudio,
+  enableLocalVideo as rtcEnableLocalVideo,
+  muteLocalAudio as rtcMuteLocalAudio,
+  muteLocalVideo as rtcMuteLocalVideo,
+  switchCamera as rtcSwitchCamera,
+  setSpeakerphoneEnabled as rtcSetSpeakerphoneEnabled,
+  destroy as rtcDestroy,
+  on as rtcOn
+} from './rtc-facade.uts'
+import { JoinChannelOptions, PermissionOptions } from '@/uni_modules/em-agora-rtc-uts-x'
+import { CALL_STATE, RTC_ERROR_CATEGORY } from './rtc-constants.uts'
+import { RtcError, createConnectionError, normalizeRtcError } from './rtc-errors.uts'
+import { RtcEventListener, RtcUnsubscribe } from './event-bus.uts'
+import { rtcLogger } from './rtc-logger.uts'
+
+/** Session 完整入房参数，在底层入房参数上增加 App ID、权限和初始静音配置。 */
+export type SessionJoinOptions = {
+  appId : string
+  channelName : string
+  token? : string
+  uid : number
+  publishAudio? : boolean
+  publishVideo? : boolean
+  autoSubscribeAudio? : boolean
+  autoSubscribeVideo? : boolean
+  videoEncoderWidth? : number
+  videoEncoderHeight? : number
+  videoEncoderFrameRate? : number
+  videoOrientationMode? : string
+  permissionOptions? : PermissionOptions
+  initialAudioMuted? : boolean
+  initialVideoMuted? : boolean
+}
+
+export type RtcStateListener = (state : string, previous : string) => void
+
+class SessionSubscription {
+  event : string
+  callback : RtcEventListener
+  unsubscribe : RtcUnsubscribe
+  active : boolean = true
+
+  constructor(event : string, callback : RtcEventListener, unsubscribe : RtcUnsubscribe) {
+    this.event = event
+    this.callback = callback
+    this.unsubscribe = unsubscribe
+  }
+}
+
+function resolvedVoid() : Promise<void> {
+  return new Promise<void>((resolve, reject) => resolve())
+}
+
+function rejected<T>(error : Error) : Promise<T> {
+  return new Promise<T>((resolve, reject) => reject(error))
+}
+
+/**
+ * 无头单频道通话控制器。
+ *
+ * generation 在取消、离开和销毁时递增，使旧异步流程在下一个 Promise 节点失效；
+ * owner 保证旧 Session 不会销毁或控制新 Session 已接管的单例 Engine。
+ */
+export class RtcCallSession {
+  private owner = {} as UTSJSONObject
+  state : string = CALL_STATE.IDLE
+  error : RtcError | null = null
+  appId : string = ''
+  disposed : boolean = false
+  private initialized : boolean = false
+  // 连接失败后原生频道可能仍需显式 leave 清理。
+  private channelActive : boolean = false
+  private generation : number = 0
+  private leavePromise : Promise<void> | null = null
+  private subscriptions = [] as SessionSubscription[]
+  private stateListeners = [] as RtcStateListener[]
+
+  get engineReady() : boolean {
+    return this.initialized && !this.disposed
+  }
+
+  get joining() : boolean {
+    return this.state == CALL_STATE.JOINING
+  }
+
+  get joined() : boolean {
+    return this.state == CALL_STATE.JOINED
+  }
+
+  /** 订阅状态变化；UI 应从这里派生展示状态。 */
+  onStateChange(callback : RtcStateListener) : RtcUnsubscribe {
+    if (this.stateListeners.indexOf(callback) < 0) this.stateListeners.push(callback)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      const index = this.stateListeners.indexOf(callback)
+      if (index >= 0) this.stateListeners.splice(index, 1)
+    }
+  }
+
+  private setState(state : string) : void {
+    if (this.state == state) return
+    const previous = this.state
+    this.state = state
+    rtcLogger.info('SESSION STATE', { previous, state } as UTSJSONObject)
+    this.stateListeners.slice(0).forEach((listener : RtcStateListener) => {
+      try {
+        listener(state, previous)
+      } catch (error) {
+        console.error('[agora-rtc] state listener failed', error)
+      }
+    })
+  }
+
+  /** 统一将销毁/代际变化转换为 cancelled，避免被 UI 误报为网络错误。 */
+  private assertActive(generation : number) : void {
+    if (this.disposed || generation != this.generation) {
+      throw new RtcError('通话操作已取消', { category: RTC_ERROR_CATEGORY.CANCELLED })
+    }
+  }
+
+  private assertEngineOwner(operation : string) : void {
+    if (!isEngineOwner(this.owner)) {
+      throw new RtcError('RTC Engine 已被其他通话接管，请结束当前通话后重试', {
+        category: RTC_ERROR_CATEGORY.STATE,
+        operation
+      })
+    }
+  }
+
+  private assertJoinActive(generation : number, operation : string) : void {
+    this.assertActive(generation)
+    this.assertEngineOwner(operation)
+  }
+
+  private startLeaveCleanup() : Promise<void> {
+    if (this.leavePromise != null) return this.leavePromise
+    const promise = rtcLeaveChannel(this.owner)
+    this.leavePromise = promise
+    // cancelPendingOperations() 是同步 API；保留拒绝供 leave() 等待，同时避免无处理拒绝。
+    promise.catch((error : Error) : void => {})
+    const clear = () => {
+      if (this.leavePromise === promise) this.leavePromise = null
+    }
+    promise.then(clear, clear)
+    return promise
+  }
+
+  /** 作废当前权限/初始化/入房流程但不销毁 Engine。 */
+  cancelPendingOperations() : void {
+    if (this.disposed) return
+    const shouldLeave = this.state == CALL_STATE.JOINING
+    this.generation += 1
+    if (shouldLeave) this.startLeaveCleanup()
+    if (this.state == CALL_STATE.REQUESTING_PERMISSION ||
+      this.state == CALL_STATE.INITIALIZING || this.state == CALL_STATE.JOINING) {
+      this.setState(this.initialized ? CALL_STATE.READY : CALL_STATE.IDLE)
+    }
+  }
+
+  /** 订阅 Facade 事件并记录退订函数，dispose() 只清理本 Session 的订阅。 */
+  on(event : string, callback : RtcEventListener) : RtcUnsubscribe {
+    const subscription = new SessionSubscription(event, callback, rtcOn(event, callback))
+    this.subscriptions.push(subscription)
+    return () => this.removeSubscription(subscription)
+  }
+
+  private removeSubscription(subscription : SessionSubscription) : void {
+    if (!subscription.active) return
+    subscription.active = false
+    subscription.unsubscribe()
+    const index = this.subscriptions.indexOf(subscription)
+    if (index >= 0) this.subscriptions.splice(index, 1)
+  }
+
+  /** 移除指定订阅；省略 callback 时移除本 Session 在该事件上的全部订阅。 */
+  off(event : string, callback : RtcEventListener | null = null) : void {
+    this.subscriptions.slice(0).forEach((subscription : SessionSubscription) => {
+      if (subscription.event != event) return
+      if (callback != null && subscription.callback !== callback) return
+      this.removeSubscription(subscription)
+    })
+  }
+
+  /** 只申请权限并初始化 Engine，不提交入房。 */
+  initialize(appId : string, permissionOptions : PermissionOptions = {
+    audio: true,
+    video: true
+  } as PermissionOptions) : Promise<void> {
+    const normalizedAppId = appId.trim()
+    if (normalizedAppId.length == 0) {
+      return rejected<void>(new RtcError('App ID 不能为空', {
+        category: RTC_ERROR_CATEGORY.PARAMETER,
+        operation: 'initialize'
+      }))
+    }
+    if (this.initialized) {
+      if (this.appId.length > 0 && this.appId != normalizedAppId) {
+        return rejected<void>(new RtcError('App ID 已变更，请先 dispose() 后创建新的 Session', {
+          category: RTC_ERROR_CATEGORY.STATE,
+          operation: 'initialize'
+        }))
+      }
+      if (!isEngineOwner(this.owner)) {
+        return rejected<void>(new RtcError('RTC Engine 已被其他通话接管，请结束当前通话后重试', {
+          category: RTC_ERROR_CATEGORY.STATE,
+          operation: 'initialize'
+        }))
+      }
+      return resolvedVoid()
+    }
+    const generation = this.generation
+    try {
+      this.assertActive(generation)
+    } catch (error) {
+      return rejected<void>(error as Error)
+    }
+    this.setState(CALL_STATE.REQUESTING_PERMISSION)
+    return requestPermissionsOrThrow(permissionOptions).then(() : Promise<void> => {
+      this.assertActive(generation)
+      this.setState(CALL_STATE.INITIALIZING)
+      return rtcInitialize(normalizedAppId, this.owner)
+    }).then(() : Promise<void> => {
+      // 原生初始化成功后先记录事实，避免取消流程遗漏 Engine 清理。
+      this.initialized = true
+      this.appId = normalizedAppId
+      try {
+        this.assertActive(generation)
+      } catch (error) {
+        const normalized = normalizeRtcError(error as Error)
+        this.initialized = false
+        this.appId = ''
+        if (this.disposed) return rejected<void>(normalized)
+        return rtcDestroy(this.owner).then(() : void => {
+          throw normalized
+        }, (destroyError : Error) : void => {
+          throw normalized
+        })
+      }
+      this.error = null
+      this.setState(CALL_STATE.READY)
+      return resolvedVoid()
+    }).catch((error : Error) : void => {
+      const normalized = normalizeRtcError(error)
+      if (!this.disposed && generation == this.generation) {
+        this.error = normalized
+        this.setState(CALL_STATE.FAILED)
+      }
+      throw normalized
+    })
+  }
+
+  /** 完成一次完整入房，resolve 时已收到 joinChannelSuccess。 */
+  join(options : SessionJoinOptions) : Promise<UTSJSONObject> {
+    const generation = this.generation
+    try {
+      this.assertActive(generation)
+      if ([CALL_STATE.IDLE, CALL_STATE.READY, CALL_STATE.FAILED].indexOf(this.state) < 0) {
+        throw new RtcError('当前状态不允许重复入房，请先离开当前频道', {
+          category: RTC_ERROR_CATEGORY.STATE,
+          operation: 'joinChannel'
+        })
+      }
+    } catch (error) {
+      return rejected<UTSJSONObject>(error as Error)
+    }
+    const publishVideo = options.publishVideo ?? true
+    const autoSubscribeVideo = options.autoSubscribeVideo ?? true
+    const initialAudioMuted = options.initialAudioMuted ?? false
+    const initialVideoMuted = options.initialVideoMuted ?? false
+    const permissionOptions = options.permissionOptions ?? {
+      audio: true,
+      video: true
+    } as PermissionOptions
+
+    return this.initialize(options.appId, permissionOptions).then(() : Promise<void> => {
+      this.assertJoinActive(generation, 'joinChannel')
+      // 断线失败后的重试先清理旧频道，避免在 JOINED 原生状态上重复 join。
+      if (!this.channelActive) return resolvedVoid()
+      return rtcLeaveChannel(this.owner).then(() : void => {
+        this.assertJoinActive(generation, 'joinChannel')
+        this.channelActive = false
+      })
+    }).then(() : Promise<void> => {
+      this.assertJoinActive(generation, 'joinChannel')
+      this.setState(CALL_STATE.JOINING)
+      return rtcEnableLocalAudio(true, this.owner)
+    }).then(() : Promise<void> => {
+      this.assertActive(generation)
+      // 初始静音必须在原生 join 前生效，避免入房后短暂发布音视频。
+      return rtcMuteLocalAudio(initialAudioMuted, this.owner)
+    }).then(() : Promise<void> => {
+      this.assertJoinActive(generation, 'joinChannel')
+      if (!publishVideo && !autoSubscribeVideo) return resolvedVoid()
+      return rtcEnableLocalVideo(!initialVideoMuted, this.owner).then(() : Promise<void> => {
+        this.assertActive(generation)
+        if (initialVideoMuted) return resolvedVoid()
+        return rtcStartPreview(this.owner)
+      }).then(() : Promise<void> => {
+        this.assertActive(generation)
+        return rtcMuteLocalVideo(initialVideoMuted, this.owner)
+      })
+    }).then(() : Promise<UTSJSONObject> => {
+      this.assertJoinActive(generation, 'joinChannel')
+      return joinChannelAndWait(options as JoinChannelOptions, this.owner)
+    }).then((result : UTSJSONObject) : Promise<UTSJSONObject> => {
+      this.assertJoinActive(generation, 'joinChannel')
+      this.channelActive = true
+      this.setState(CALL_STATE.JOINED)
+      // 部分设备入房前设置路由返回 NOT_READY(-3)，因此入房成功后再设置默认路由。
+      return rtcSetSpeakerphoneEnabled(publishVideo, this.owner).then(() : UTSJSONObject => result,
+        (routeError : Error) : UTSJSONObject => {
+          const normalized = normalizeRtcError(routeError)
+          if (normalized.category == RTC_ERROR_CATEGORY.CANCELLED) throw normalized
+          this.assertJoinActive(generation, 'setEnableSpeakerphone')
+          // 路由可能被耳机或系统策略拒绝，不能让已经成功的通话进入 failed。
+          rtcLogger.warn('DEFAULT AUDIO ROUTE ERROR', {
+            enabled: publishVideo,
+            error: normalized
+          } as UTSJSONObject)
+          return result
+        })
+    }).catch((error : Error) : UTSJSONObject => {
+      const normalized = normalizeRtcError(error)
+      // 用户主动离开/取消时，leave() 已写目标状态，不能再用 failed 覆盖。
+      if (!this.disposed && generation == this.generation &&
+        this.state != CALL_STATE.LEAVING && this.state != CALL_STATE.READY) {
+        this.error = normalized
+        this.setState(CALL_STATE.FAILED)
+      }
+      throw normalized
+    })
+  }
+
+  /** 离开当前频道；Engine 保留，可在同一实例中重新 join()。 */
+  leave() : Promise<void> {
+    try {
+      this.assertActive(this.generation)
+    } catch (error) {
+      return rejected<void>(error as Error)
+    }
+    const previous = this.state
+    // 先作废旧 join，再复用 cancelPendingOperations() 已发起的同一次原生清理。
+    this.generation += 1
+    const generation = this.generation
+    this.setState(CALL_STATE.LEAVING)
+    return this.startLeaveCleanup().then(() : void => {
+      this.assertActive(generation)
+      this.channelActive = false
+      this.setState(CALL_STATE.READY)
+    }).catch((error : Error) : void => {
+      const normalized = normalizeRtcError(error)
+      if (!this.disposed && generation == this.generation) {
+        this.error = normalized
+        this.setState(previous == CALL_STATE.JOINED || previous == CALL_STATE.JOINING ?
+          CALL_STATE.JOINED :
+          CALL_STATE.READY)
+      }
+      throw normalized
+    })
+  }
+
+  /** 将原生连接失败纳入 Session 状态机；保留 channelActive 供重试前清理。 */
+  handleConnectionFailure(data : UTSJSONObject) : RtcError {
+    const error = createConnectionError(data)
+    if (!this.disposed && this.state != CALL_STATE.LEAVING) {
+      this.error = error
+      this.setState(CALL_STATE.FAILED)
+    }
+    return error
+  }
+
+  /** 永久释放实例，可重复调用；只有 Engine 持有者会真正销毁原生资源。 */
+  dispose() : Promise<void> {
+    if (this.disposed) return resolvedVoid()
+    this.disposed = true
+    this.initialized = false
+    this.channelActive = false
+    this.generation += 1
+    this.setState(CALL_STATE.DISPOSED)
+    this.subscriptions.slice(0).forEach((subscription : SessionSubscription) => {
+      this.removeSubscription(subscription)
+    })
+    this.stateListeners = []
+    return rtcDestroy(this.owner)
+  }
+
+  private assertDeviceReady(operation : string) : void {
+    this.assertActive(this.generation)
+    if (!this.initialized) {
+      throw new RtcError('RTC Engine 尚未初始化', {
+        category: RTC_ERROR_CATEGORY.STATE,
+        operation
+      })
+    }
+    this.assertEngineOwner(operation)
+  }
+
+  private callDevice(operation : string, invoke : () => Promise<void>) : Promise<void> {
+    try {
+      this.assertDeviceReady(operation)
+      return invoke()
+    } catch (error) {
+      return rejected<void>(error as Error)
+    }
+  }
+
+  startPreview() : Promise<void> {
+    return this.callDevice('startPreview', () => rtcStartPreview(this.owner))
+  }
+  stopPreview() : Promise<void> {
+    return this.callDevice('stopPreview', () => rtcStopPreview(this.owner))
+  }
+  enableLocalAudio(enabled : boolean) : Promise<void> {
+    return this.callDevice('enableLocalAudio', () => rtcEnableLocalAudio(enabled, this.owner))
+  }
+  enableLocalVideo(enabled : boolean) : Promise<void> {
+    return this.callDevice('enableLocalVideo', () => rtcEnableLocalVideo(enabled, this.owner))
+  }
+  muteLocalAudio(muted : boolean) : Promise<void> {
+    return this.callDevice('muteLocalAudioStream', () => rtcMuteLocalAudio(muted, this.owner))
+  }
+  muteLocalVideo(muted : boolean) : Promise<void> {
+    return this.callDevice('muteLocalVideoStream', () => rtcMuteLocalVideo(muted, this.owner))
+  }
+  switchCamera() : Promise<void> {
+    return this.callDevice('switchCamera', () => rtcSwitchCamera(this.owner))
+  }
+  setSpeakerphoneEnabled(enabled : boolean) : Promise<void> {
+    return this.callDevice('setEnableSpeakerphone', () => rtcSetSpeakerphoneEnabled(enabled, this.owner))
+  }
+}
+
+export { RTC_CONNECTION_STATE, REMOTE_MEDIA_STATE, CALL_STATE, RTC_ERROR_CATEGORY, RTC_EVENT } from './rtc-constants.uts'

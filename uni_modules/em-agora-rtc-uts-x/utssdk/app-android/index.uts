@@ -1,0 +1,567 @@
+import View from 'android.view.View'
+import OnLayoutChangeListener from 'android.view.View.OnLayoutChangeListener'
+import TextureView from 'android.view.TextureView'
+import SurfaceView from 'android.view.SurfaceView'
+import ViewOutlineProvider from 'android.view.ViewOutlineProvider'
+import Outline from 'android.graphics.Outline'
+import Color from 'android.graphics.Color'
+import Build from 'android.os.Build'
+import Looper from 'android.os.Looper'
+import {
+  ChannelMediaOptions,
+  Constants,
+  IRtcEngineEventHandler,
+  RtcEngine,
+  RtcEngineConfig
+} from 'io.agora.rtc2'
+import RtcStats from 'io.agora.rtc2.IRtcEngineEventHandler.RtcStats'
+import VideoSourceType from 'io.agora.rtc2.Constants.VideoSourceType'
+import VideoCanvas from 'io.agora.rtc2.video.VideoCanvas'
+import VideoEncoderConfiguration from 'io.agora.rtc2.video.VideoEncoderConfiguration'
+import VideoDimensions from 'io.agora.rtc2.video.VideoEncoderConfiguration.VideoDimensions'
+import ORIENTATION_MODE from 'io.agora.rtc2.video.VideoEncoderConfiguration.ORIENTATION_MODE'
+import { JoinChannelOptions, PermissionOptions, RtcEventCallback } from '../interface.uts'
+
+const INVALID_ARGUMENT = -2
+const ENGINE_NOT_CREATED = -1001
+const ENGINE_APP_ID_CHANGED = -1002
+
+var rtcEngine: RtcEngine | null = null
+var rtcAppId = ''
+var rtcEventCallback: RtcEventCallback | null = null
+
+/** Agora 原生回调运行在 SDK 内部线程，统一派发回主线程，避免 uni-app x 标准模式跨线程触发 UI 更新。 */
+function runOnMainThread(action : () => void) {
+  if (Looper.myLooper() == Looper.getMainLooper()) {
+    action()
+  } else {
+    UTSAndroid.getDispatcher('main').async(function(_) {
+      action()
+    }, null)
+  }
+}
+
+function emit(event: string, data: UTSJSONObject) {
+  runOnMainThread(() => {
+    rtcEventCallback?.(event, data)
+  })
+}
+
+class AgoraRtcEventHandler extends IRtcEngineEventHandler {
+  constructor() {
+    super()
+  }
+
+  override onJoinChannelSuccess(channel: string, uid: Int, elapsed: Int) {
+    emit('joinChannelSuccess', { channel, uid, elapsed } as UTSJSONObject)
+  }
+
+  override onLeaveChannel(stats: RtcStats) {
+    emit('leaveChannel', { duration: stats.totalDuration } as UTSJSONObject)
+  }
+
+  override onUserJoined(uid: Int, elapsed: Int) {
+    emit('userJoined', { uid, elapsed } as UTSJSONObject)
+  }
+
+  override onUserOffline(uid: Int, reason: Int) {
+    emit('userOffline', { uid, reason } as UTSJSONObject)
+  }
+
+  override onConnectionStateChanged(state: Int, reason: Int) {
+    emit('connectionStateChanged', { state, reason } as UTSJSONObject)
+  }
+
+  override onRemoteVideoStateChanged(uid: Int, state: Int, reason: Int, elapsed: Int) {
+    emit('remoteVideoStateChanged', { uid, state, reason, elapsed } as UTSJSONObject)
+  }
+
+  override onRemoteAudioStateChanged(uid: Int, state: Int, reason: Int, elapsed: Int) {
+    emit('remoteAudioStateChanged', { uid, state, reason, elapsed } as UTSJSONObject)
+  }
+
+  // uid=0 为本地预览；width/height 为旋转前尺寸，rotation 由 UI 归一。
+  override onVideoSizeChanged(source: VideoSourceType, uid: Int, width: Int, height: Int, rotation: Int) {
+    emit('videoSizeChanged', { uid, width, height, rotation } as UTSJSONObject)
+  }
+
+  override onError(err: Int) {
+    emit('error', { code: err } as UTSJSONObject)
+  }
+}
+
+const rtcEventHandler = new AgoraRtcEventHandler()
+
+/** 只保留一个原生监听器，由 JS 层负责事件分发；RTC 事件需持续回调。 */
+@UTSJS.keepAlive
+export function setEventListener(callback : RtcEventCallback | null) {
+  rtcEventCallback = callback
+}
+
+/** 按场景申请采集权限；语音不申请摄像头，Android 12+ 音频场景附加可选蓝牙权限。 */
+@UTSJS.keepAlive
+export function requestPermissions(options: PermissionOptions, callback: (granted: boolean) => void) {
+  const permissions: string[] = []
+  if (options.video != false) permissions.push('android.permission.CAMERA')
+  if (options.audio != false) permissions.push('android.permission.RECORD_AUDIO')
+  const needBluetoothPermission = options.audio != false && Build.VERSION.SDK_INT >= 31
+  const bluetoothPermissions: string[] = []
+  if (needBluetoothPermission) bluetoothPermissions.push('android.permission.BLUETOOTH_CONNECT')
+  const notifyResult = (granted : boolean) => {
+    runOnMainThread(() => {
+      callback(granted)
+    })
+  }
+  if (permissions.length == 0) {
+    notifyResult(true)
+    return
+  }
+  UTSAndroid.requestSystemPermission(
+    UTSAndroid.getUniActivity()!,
+    permissions,
+    (allRight: boolean, _grantedList: string[]) => {
+      if (!allRight || !needBluetoothPermission) {
+        notifyResult(allRight)
+        return
+      }
+      // 蓝牙只影响可选音频路由，拒绝后仍返回已获批的基础通话权限结果。
+      UTSAndroid.requestSystemPermission(
+        UTSAndroid.getUniActivity()!,
+        bluetoothPermissions,
+        (_allRight: boolean, _bluetoothGrantedList: string[]) => notifyResult(true),
+        (_bluetoothDoNotAskAgain: boolean, _bluetoothGrantedList: string[]) => notifyResult(true)
+      )
+    },
+    (_baseDoNotAskAgain: boolean, _grantedList: string[]) => notifyResult(false)
+  )
+}
+
+export function createRtcEngine(appId: string): number {
+  const normalizedAppId = appId.trim()
+  if (normalizedAppId.length == 0) return INVALID_ARGUMENT
+  if (rtcEngine != null) return rtcAppId == normalizedAppId ? 0 : ENGINE_APP_ID_CHANGED
+
+  try {
+    const config = new RtcEngineConfig()
+    config.mContext = UTSAndroid.getAppContext()!
+    config.mAppId = normalizedAppId
+    config.mEventHandler = rtcEventHandler
+    rtcEngine = RtcEngine.create(config)
+    rtcAppId = normalizedAppId
+    emit('engineInitialized', { appId: normalizedAppId } as UTSJSONObject)
+    return 0
+  } catch (e) {
+    // 创建中途失败时可能已经分配了原生资源，先销毁再清空引用。
+    try {
+      RtcEngine.destroy()
+    } catch (destroyError) {
+      console.log(`[agora-rtc] destroy after create failure: ${destroyError}`)
+    }
+    rtcEngine = null
+    rtcAppId = ''
+    emit('error', { code: ENGINE_NOT_CREATED, message: e.toString() } as UTSJSONObject)
+    return ENGINE_NOT_CREATED
+  }
+}
+
+export function joinChannel(options: JoinChannelOptions): number {
+  const engine = rtcEngine
+  if (engine == null) return ENGINE_NOT_CREATED
+  if (options.channelName.trim().length == 0) return INVALID_ARGUMENT
+  if (options.uid < 0 || options.uid > 2147483647 || options.uid % 1 != 0) return INVALID_ARGUMENT
+
+  const publishAudio = options.publishAudio ?? true
+  const publishVideo = options.publishVideo ?? true
+  const autoSubscribeAudio = options.autoSubscribeAudio ?? true
+  const autoSubscribeVideo = options.autoSubscribeVideo ?? true
+
+  var result = Number.from(engine.setChannelProfile(Constants.CHANNEL_PROFILE_COMMUNICATION))
+  if (result != 0) return result
+  result = Number.from(engine.setClientRole(Constants.CLIENT_ROLE_BROADCASTER))
+  if (result != 0) return result
+  // 纯语音场景不启用视频模块，避免重新拉起摄像头和本地预览。
+  if (publishAudio || autoSubscribeAudio) {
+    result = Number.from(engine.enableAudio())
+    if (result != 0) return result
+  }
+  const encoderConfig = new VideoEncoderConfiguration()
+  encoderConfig.dimensions = new VideoDimensions(
+    (options.videoEncoderWidth ?? 960).toInt(),
+    (options.videoEncoderHeight ?? 540).toInt()
+  )
+  encoderConfig.frameRate = (options.videoEncoderFrameRate ?? 24).toInt()
+  encoderConfig.bitrate = VideoEncoderConfiguration.STANDARD_BITRATE
+  const orientationMode = options.videoOrientationMode ?? 'adaptive'
+  if (orientationMode == 'portrait') {
+    encoderConfig.orientationMode = ORIENTATION_MODE.ORIENTATION_MODE_FIXED_PORTRAIT
+  } else if (orientationMode == 'landscape') {
+    encoderConfig.orientationMode = ORIENTATION_MODE.ORIENTATION_MODE_FIXED_LANDSCAPE
+  } else {
+    encoderConfig.orientationMode = ORIENTATION_MODE.ORIENTATION_MODE_ADAPTIVE
+  }
+  result = Number.from(engine.setVideoEncoderConfiguration(encoderConfig))
+  if (result != 0) return result
+  if (publishVideo || autoSubscribeVideo) {
+    result = Number.from(engine.enableVideo())
+    if (result != 0) return result
+  }
+
+  const mediaOptions = new ChannelMediaOptions()
+  mediaOptions.publishMicrophoneTrack = publishAudio
+  mediaOptions.publishCameraTrack = publishVideo
+  mediaOptions.autoSubscribeAudio = autoSubscribeAudio
+  mediaOptions.autoSubscribeVideo = autoSubscribeVideo
+  mediaOptions.clientRoleType = Constants.CLIENT_ROLE_BROADCASTER
+  mediaOptions.channelProfile = Constants.CHANNEL_PROFILE_COMMUNICATION
+
+  const token = options.token ?? ''
+  return Number.from(engine.joinChannel(token.length > 0 ? token : null, options.channelName, options.uid.toInt(), mediaOptions))
+}
+
+export function leaveChannel(): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.leaveChannel())
+}
+
+/** 预览场景不发 join，必须显式开启视频模块，否则 setupLocalVideo + startPreview 只有黑屏。 */
+export function enableVideo(): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.enableVideo())
+}
+
+export function startPreview(): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.startPreview())
+}
+
+export function stopPreview(): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.stopPreview())
+}
+
+export function enableLocalAudio(enabled: boolean): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.enableLocalAudio(enabled))
+}
+
+export function enableLocalVideo(enabled: boolean): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.enableLocalVideo(enabled))
+}
+
+/** 只停止发送本地音频，保留麦克风采集和音频会话；关闭麦克风请用 enableLocalAudio(false)。 */
+export function muteLocalAudioStream(muted: boolean): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.muteLocalAudioStream(muted))
+}
+
+/** 只停止发送本地视频，保留摄像头采集；关闭摄像头请用 enableLocalVideo(false)。 */
+export function muteLocalVideoStream(muted: boolean): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.muteLocalVideoStream(muted))
+}
+
+export function switchCamera(): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.switchCamera())
+}
+
+/** true 使用扬声器，false 使用听筒；连接外部音频设备时以系统最终路由为准。 */
+export function setEnableSpeakerphone(enabled: boolean): number {
+  const engine = rtcEngine
+  return engine == null ? ENGINE_NOT_CREATED : Number.from(engine.setEnableSpeakerphone(enabled))
+}
+
+/** uid=0 绑定本地预览，uid>0 绑定远端用户。renderMode 支持 hidden/fit。 */
+export function setupVideoView(view: View, uid: number, renderMode: string): number {
+  const engine = rtcEngine
+  if (engine == null) return ENGINE_NOT_CREATED
+  if (uid < 0 || uid > 2147483647 || uid % 1 != 0) return INVALID_ARGUMENT
+  if (renderMode != 'fit' && renderMode != 'hidden') return INVALID_ARGUMENT
+  const mode = renderMode == 'fit' ? Constants.RENDER_MODE_FIT : Constants.RENDER_MODE_HIDDEN
+  const canvas = new VideoCanvas(view, mode, uid.toInt())
+  return Number.from(uid == 0 ? engine.setupLocalVideo(canvas) : engine.setupRemoteVideo(canvas))
+}
+
+export function clearVideoView(uid: number): number {
+  const engine = rtcEngine
+  if (engine == null) return 0
+  if (uid < 0 || uid > 2147483647 || uid % 1 != 0) return INVALID_ARGUMENT
+  if (uid == 0) return Number.from(engine.setupLocalVideo(null))
+  const canvas = new VideoCanvas(null, Constants.RENDER_MODE_HIDDEN, uid.toInt())
+  return Number.from(engine.setupRemoteVideo(canvas))
+}
+
+export function destroyRtcEngine() {
+  rtcEventCallback = null
+  const engine = rtcEngine
+  if (engine != null) {
+    // 先退出频道再销毁，避免残留连接影响下一次入房。
+    try {
+      engine.leaveChannel()
+    } catch (leaveError) {
+      console.log(`[agora-rtc] leave before destroy: ${leaveError}`)
+    }
+  }
+  rtcEngine = null
+  rtcAppId = ''
+  RtcEngine.destroy()
+}
+
+/**
+ * uni-app x 标准模式组件（native-view）使用的原生视图绑定对象。
+ * uni-app 的 nvue 兼容模式组件仍由 utssdk/app-android/index.vue 提供。
+ * UniNativeViewElement 只在 uni-app x 中存在，必须条件编译，避免传统 uni-app 编译失败。
+ */
+// #ifdef UNI-APP-X
+export class AgoraVideoView {
+  private videoView : View | null = null
+  private surfaceView : SurfaceView | null = null
+  private textureView : TextureView | null = null
+  private layoutListener : AgoraVideoLayoutListener | null = null
+  private hasBound = false
+  private boundUid = 0
+  private boundRenderMode = ''
+  private renderType : string = 'texture'
+  private cornerRadius : number = 0
+
+  constructor(element : UniNativeViewElement, renderType : string, cornerRadius : number) {
+    this.renderType = renderType
+    this.cornerRadius = cornerRadius
+    // 不把 UniNativeViewElement 存为实例字段：Vapor 模式下 JS 桥的 ProxyModule 会缓存 UTS 实例直到 JS GC，
+    // 若持有 element 会连带引用 UniPage 与已销毁的 Activity 触发 LeakCanary 报警。
+    this.bindNativeView(element)
+  }
+
+  private bindNativeView(element : UniNativeViewElement) {
+    // 与官方 native-button 一致：用 native-view 所在 Activity 作为 Context。
+    const context = element.getAndroidActivity()
+    if (context == null) {
+      console.log('[agora-view] bindNativeView 跳过：Activity 为空')
+      return
+    }
+    const useTexture = this.renderType != 'surface' || this.cornerRadius > 0
+    const view : View = useTexture ? new TextureView(context!) : new SurfaceView(context!)
+    this.videoView = view
+    if (useTexture) {
+      // TextureView 不支持 setBackgroundColor（会抛 UnsupportedOperationException），底色由外层容器负责。
+      this.textureView = view as TextureView
+    } else {
+      view.setBackgroundColor(Color.BLACK)
+      this.surfaceView = view as SurfaceView
+    }
+    const listener = new AgoraVideoLayoutListener(this)
+    this.layoutListener = listener
+    view.addOnLayoutChangeListener(listener)
+    element.bindAndroidView(view)
+    if (this.cornerRadius > 0) this.applyCornerClip()
+  }
+
+  /** 布局尺寸确定或变化后重算圆角裁剪轮廓，解决刚挂载时宽高为 0 匹配不到父容器的问题。 */
+  onViewLayoutChanged() {
+    if (this.cornerRadius > 0) this.applyCornerClip()
+  }
+
+  getBoundUid() : number {
+    return this.boundUid
+  }
+
+  /** uid=0 绑定本地预览，uid>0 绑定远端用户；返回原生错误码，0 表示成功。 */
+  bindVideo(uid : number, renderMode : string) : number {
+    if (uid < 0 || uid > 2147483647 || uid % 1 != 0) return -2
+    if (renderMode != 'fit' && renderMode != 'hidden') return -2
+    const view = this.videoView
+    if (view == null) return -1
+    if (this.hasBound && this.boundUid == uid && this.boundRenderMode == renderMode) return 0
+    if (this.hasBound) {
+      const clearResult = this.clearBoundVideoView()
+      if (clearResult != 0) return clearResult
+    }
+    const result = setupVideoView(view!, uid, renderMode)
+    this.hasBound = result == 0
+    if (this.hasBound) {
+      this.boundUid = uid
+      this.boundRenderMode = renderMode
+      if (this.cornerRadius > 0) this.applyCornerClip()
+    }
+    return result
+  }
+
+  unbindVideo() : number {
+    return this.clearBoundVideoView()
+  }
+
+  private clearBoundVideoView() : number {
+    if (!this.hasBound) return 0
+    const result = clearVideoView(this.boundUid)
+    if (result == 0) {
+      this.hasBound = false
+      this.boundRenderMode = ''
+    }
+    return result
+  }
+
+  setCornerRadius(radius : number) {
+    this.cornerRadius = radius
+    if (radius > 0) {
+      this.applyCornerClip()
+    } else {
+      this.clearCornerClip()
+    }
+  }
+
+  setDragTranslation(dx : number, dy : number) {
+    const video = this.videoView
+    if (video == null) return
+    const container = this.findDragContainer()
+    if (container == null) return
+    const density = video!.getResources().getDisplayMetrics().density
+    container!.setTranslationX((dx * density).toFloat())
+    container!.setTranslationY((dy * density).toFloat())
+  }
+
+  clearDragTranslation() {
+    const container = this.findDragContainer()
+    if (container == null) return
+    const zero = (0 * 1.0).toFloat()
+    container!.setTranslationX(zero)
+    container!.setTranslationY(zero)
+  }
+
+  /** 向上找到与视频同尺寸的最外层容器，供小窗拖动整体位移。 */
+  private findDragContainer() : View | null {
+    const video = this.videoView
+    if (video == null) return null
+    var current : View = video!
+    var level = 0
+    while (level < 6) {
+      const up = current.getParent()
+      if (up == null) return current
+      const container = up as View
+      const widthDiff = Math.abs(container.getWidth() - current.getWidth())
+      const heightDiff = Math.abs(container.getHeight() - current.getHeight())
+      if (widthDiff > 2 || heightDiff > 2) return current
+      current = container
+      level += 1
+    }
+    return current
+  }
+
+  /** TextureView 的圆角需要作用在原生父容器上，才能裁剪到视频纹理。 */
+  private applyCornerClip() {
+    const video = this.videoView
+    if (video == null || this.cornerRadius <= 0) return
+    const density = video!.getResources().getDisplayMetrics().density
+    const radius = (this.cornerRadius * density).toFloat()
+    video!.setOutlineProvider(new AgoraVideoOutlineProvider(radius))
+    video!.setClipToOutline(true)
+    video!.invalidateOutline()
+    var current : View = video!
+    var level = 0
+    while (level < 4) {
+      const up = current.getParent()
+      if (up == null) return
+      const container = up as View
+      const widthDiff = Math.abs(container.getWidth() - video!.getWidth())
+      const heightDiff = Math.abs(container.getHeight() - video!.getHeight())
+      if (widthDiff <= 2 && heightDiff <= 2) {
+        container.setOutlineProvider(new AgoraVideoOutlineProvider(radius))
+        container.setClipToOutline(true)
+        container.invalidateOutline()
+        return
+      }
+      current = container
+      level += 1
+    }
+  }
+
+  private clearCornerClip() {
+    const video = this.videoView
+    if (video == null) return
+    video!.setClipToOutline(false)
+    var current : View = video!
+    var level = 0
+    while (level < 4) {
+      const up = current.getParent()
+      if (up == null) return
+      const container = up as View
+      const widthDiff = Math.abs(container.getWidth() - video!.getWidth())
+      const heightDiff = Math.abs(container.getHeight() - video!.getHeight())
+      if (widthDiff <= 2 && heightDiff <= 2) {
+        container.setClipToOutline(false)
+        return
+      }
+      current = container
+      level += 1
+    }
+  }
+
+  /** 组件卸载时解绑画面并释放原生视图引用与布局监听器。 */
+  destroy() {
+    this.clearBoundVideoView()
+    const view = this.videoView
+    const listener = this.layoutListener
+    if (listener != null) {
+      listener!.detach()
+    }
+    if (view != null) {
+      if (listener != null) {
+        view!.removeOnLayoutChangeListener(listener!)
+      }
+      this.clearCornerClip()
+    }
+    this.layoutListener = null
+    this.surfaceView = null
+    this.textureView = null
+    this.videoView = null
+  }
+}
+
+class AgoraVideoLayoutListener implements OnLayoutChangeListener {
+  private owner : AgoraVideoView | null
+
+  constructor(owner : AgoraVideoView) {
+    this.owner = owner
+  }
+
+  detach() {
+    this.owner = null
+  }
+
+  override onLayoutChange(
+    v : View | null,
+    left : Int,
+    top : Int,
+    right : Int,
+    bottom : Int,
+    oldLeft : Int,
+    oldTop : Int,
+    oldRight : Int,
+    oldBottom : Int
+  ) {
+    const target = this.owner
+    if (target == null) return
+    const width = right - left
+    const height = bottom - top
+    const oldWidth = oldRight - oldLeft
+    const oldHeight = oldBottom - oldTop
+    if (width > 0 && height > 0 && (width != oldWidth || height != oldHeight)) {
+      target!.onViewLayoutChanged()
+    }
+  }
+}
+
+class AgoraVideoOutlineProvider extends ViewOutlineProvider {
+  private radius : Float
+
+  constructor(radius : Float) {
+    super()
+    this.radius = radius
+  }
+
+  override getOutline(view : View | null, outline : Outline | null) {
+    if (view == null || outline == null) return
+    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), this.radius)
+  }
+}
+// #endif

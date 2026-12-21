@@ -144,6 +144,20 @@
 				}
 			}
 		}
+		// #ifdef APP-ANDROID || APP-IOS
+		,{
+			"path": "pages/call/call",
+			"style": {
+				"navigationBarTitleText": "通话",
+				"navigationStyle": "custom",
+				"disableScroll": true,
+				"backgroundColor": "#0b0b0f",
+				"app-plus": {
+					"titleNView": false
+				}
+			}
+		}
+		// #endif
 	],
 	"subPackages": [
 		{

@@ -1,0 +1,256 @@
+import { RtcError } from './rtc-errors.uts'
+
+/** App 私有用户目录中的 RTC 诊断日志。 */
+export const RTC_LOG_FILE_NAME = 'easemob-rtc.log'
+export const RTC_LOG_MAX_BYTES = 2 * 1024 * 1024
+
+const SENSITIVE_KEYS = ['token', 'accesstoken', 'appcertificate', 'certificate', 'password', 'secret']
+const FILE_ERROR_WARN_INTERVAL_MS = 10000
+
+let sequence = 0
+let loggingEnabled = true
+let lastFileErrorWarnAt = 0
+let writeQueue = new Promise<number>((resolve, reject) => resolve(0))
+
+function maskAppId(value : string) : string {
+  if (value.length == 0) return ''
+  if (value.length <= 8) return `${value.substring(0, 2)}***`
+  return `${value.substring(0, 4)}***${value.substring(value.length - 4)}`
+}
+
+function sanitizeError(error : Error) : UTSJSONObject {
+  const output = {
+    message: error.message
+  } as UTSJSONObject
+  if (error instanceof RtcError) {
+    output['category'] = error.category
+    output['code'] = error.code
+    output['reason'] = error.reason
+    output['operation'] = error.operation
+    output['userMessage'] = error.userMessage
+  }
+  return output
+}
+
+/** 深度脱敏并限制体积；动态 JSON 边界使用 any，插件公开 API 不使用 any。 */
+function sanitizeValue(value : any, depth : number = 0) : any {
+  if (value == null) return value
+  if (value instanceof Error) return sanitizeError(value)
+  if (typeof value == 'function') return '[Function]'
+  if (typeof value != 'object') return value
+  if (depth > 4) return '[MaxDepth]'
+  if (Array.isArray(value)) {
+    const input = value as any[]
+    const output = [] as any[]
+    input.slice(0, 50).forEach((item : any) => output.push(sanitizeValue(item, depth + 1)))
+    return output
+  }
+  const input = value as UTSJSONObject
+  const output = {} as UTSJSONObject
+  Object.keys(input).slice(0, 80).forEach((key : string) => {
+    const item = input[key]
+    const normalizedKey = key.toLowerCase()
+    if (SENSITIVE_KEYS.indexOf(normalizedKey) >= 0) {
+      output[key] = item == null || item.toString().length == 0 ?
+        '[EMPTY]' :
+        `[REDACTED:length=${item.toString().length}]`
+    } else if (normalizedKey == 'appid') {
+      output[key] = maskAppId(item == null ? '' : item.toString())
+    } else {
+      output[key] = sanitizeValue(item, depth + 1)
+    }
+  })
+  return output
+}
+
+function safeStringify(value : UTSJSONObject) : string {
+  try {
+    return JSON.stringify(sanitizeValue(value))
+  } catch (error) {
+    return '{"message":"日志参数序列化失败"}'
+  }
+}
+
+function consoleWrite(level : string, line : string) : void {
+  if (level == 'ERROR') console.error(line)
+  else if (level == 'WARN') console.warn(line)
+  else console.log(line)
+}
+
+function handleFileError(error : FileSystemManagerFail) : void {
+  const now = Date.now()
+  if (now - lastFileErrorWarnAt < FILE_ERROR_WARN_INTERVAL_MS) return
+  lastFileErrorWarnAt = now
+  console.warn('[agora-rtc] 日志写入失败', error.errMsg)
+}
+
+function utf8ByteLength(value : string) : number {
+  let bytes = 0
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        index++
+      } else bytes += 3
+    } else bytes += 3
+  }
+  return bytes
+}
+
+export function getRtcLogFilePath() : string {
+  return `${uni.env.USER_DATA_PATH}/${RTC_LOG_FILE_NAME}`
+}
+
+/** 普通日志写入失败只降级到 console，不影响 RTC。 */
+function writeLogContent(content : string, overwrite : boolean) : Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const success = (res : FileManagerSuccessResult) => resolve()
+    const fail = (error : FileSystemManagerFail) => {
+      handleFileError(error)
+      resolve()
+    }
+    try {
+      if (overwrite) {
+        uni.getFileSystemManager().writeFile({
+          filePath: getRtcLogFilePath(),
+          data: content,
+          encoding: 'utf-8',
+          success,
+          fail
+        } as WriteFileOptions)
+      } else {
+        uni.getFileSystemManager().appendFile({
+          filePath: getRtcLogFilePath(),
+          data: content,
+          encoding: 'utf-8',
+          success,
+          fail
+        } as AppendFileOptions)
+      }
+    } catch (error) {
+      console.warn('[agora-rtc] 日志写入失败', (error as Error).message)
+      resolve()
+    }
+  })
+}
+
+function appendLine(line : string) : Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let content = `${line}\n`
+    if (utf8ByteLength(content) > RTC_LOG_MAX_BYTES) {
+      content = '[agora-rtc] 单条日志超过文件上限，文件内已省略该行，请查看 console。\n'
+    }
+    // 文件最多 2 MiB，低于官方建议的 16 MiB 单次读取上限。
+    uni.getFileSystemManager().readFile({
+      filePath: getRtcLogFilePath(),
+      encoding: 'utf-8',
+      success: (res : ReadFileSuccessResult) => {
+        const existing = res.data as string
+        const overwrite = utf8ByteLength(existing) + utf8ByteLength(content) > RTC_LOG_MAX_BYTES
+        writeLogContent(content, overwrite).then(() => resolve())
+      },
+      fail: (error : FileSystemManagerFail) => {
+        if (error.errCode == 1300002) {
+          writeLogContent(content, true).then(() => resolve())
+        } else {
+          // 非“文件不存在”错误时优先追加，避免意外覆盖已有诊断。
+          writeLogContent(content, false).then(() => resolve())
+        }
+      }
+    } as ReadFileOptions)
+  })
+}
+
+function enqueueWrite(operation : () => Promise<void>) : Promise<void> {
+  const result = writeQueue.then((value : number) : Promise<void> => operation())
+  // 无论本次是否失败，后续日志都必须继续执行。
+  writeQueue = result.then((): number => 0, (error : Error): number => 0)
+  return result
+}
+
+function write(level : string, message : string, data : UTSJSONObject | null) : string {
+  if (!loggingEnabled) return ''
+  sequence += 1
+  const id = `rtc-${Date.now()}-${sequence}`
+  const suffix = data == null ? '' : ` ${safeStringify(data)}`
+  const line = `${new Date().toISOString()} [${level}] [${id}] ${message}${suffix}`
+  consoleWrite(level, line)
+  enqueueWrite(() => appendLine(line)).catch((error : Error) : void => {
+    console.warn('[agora-rtc] 日志写入失败', error.message)
+  })
+  return id
+}
+
+export class RtcLogger {
+  debug(message : string, data : UTSJSONObject | null = null) : string {
+    return write('DEBUG', message, data)
+  }
+  info(message : string, data : UTSJSONObject | null = null) : string {
+    return write('INFO', message, data)
+  }
+  warn(message : string, data : UTSJSONObject | null = null) : string {
+    return write('WARN', message, data)
+  }
+  error(message : string, data : UTSJSONObject | null = null) : string {
+    return write('ERROR', message, data)
+  }
+}
+
+export const rtcLogger = new RtcLogger()
+
+/** 给一次 API 调用生成统一 ID，成功和失败使用相同 ID。 */
+export function traceRtcApi<T>(operation : string, details : UTSJSONObject | null, invoke : () => Promise<T>) : Promise<T> {
+  const startedAt = Date.now()
+  const callId = rtcLogger.debug(`API ${operation} START`, details)
+  let result : Promise<T>
+  try {
+    result = invoke()
+  } catch (error) {
+    const normalized = error as Error
+    rtcLogger.error(`API ${operation} ERROR`, {
+      callId,
+      durationMs: Date.now() - startedAt,
+      error: normalized
+    } as UTSJSONObject)
+    return new Promise<T>((resolve, reject) => reject(normalized))
+  }
+  return result.then((value : T) : T => {
+    rtcLogger.debug(`API ${operation} SUCCESS`, {
+      callId,
+      durationMs: Date.now() - startedAt
+    } as UTSJSONObject)
+    return value
+  }, (error : Error) : T => {
+    rtcLogger.error(`API ${operation} ERROR`, {
+      callId,
+      durationMs: Date.now() - startedAt,
+      error
+    } as UTSJSONObject)
+    throw error
+  })
+}
+
+/** 等待当前已排队日志落盘，不阻塞 RTC 操作本身。 */
+export function flushRtcLogs() : Promise<void> {
+  return writeQueue.then((value : number) : void => {})
+}
+
+export function setRtcLoggingEnabled(enabled : boolean) : void {
+  loggingEnabled = enabled
+}
+
+export function clearRtcLogs() : Promise<void> {
+  return enqueueWrite(() => new Promise<void>((resolve, reject) => {
+    uni.getFileSystemManager().writeFile({
+      filePath: getRtcLogFilePath(),
+      data: '',
+      encoding: 'utf-8',
+      success: (res : FileManagerSuccessResult) => resolve(),
+      fail: (error : FileSystemManagerFail) => reject(new Error(error.errMsg))
+    } as WriteFileOptions)
+  }))
+}

@@ -12,11 +12,12 @@ import type {
 } from 'easemob-websdk'
 import { applyMessageBody, toMultiBodySegmentItems } from './message-body'
 import { multiBodyPreviewOf, multiBodyTextOf } from '../utils/multi-body'
+import { callRecordIdOf, customMessagePreviewOf, isCallInviteSignalMessage } from '../utils/call'
 import { CMD_ACTION, CONVERSATION_MESSAGE_RETAIN_LIMIT, CONVERSATION_TYPE, ERROR_CODE, GROUP_READ_RECEIPT_BATCH, MESSAGE_EXT_KEY, MESSAGE_STATUS, MESSAGE_TYPE, STREAM_MESSAGE_STATUS } from '../constants'
 import type { ConversationTypeValue, ErrorCodeValue, MessageTypeValue, StreamMessageStatusValue } from '../constants'
 import { connectionStore } from '../store/connection'
 import { uiConfig } from '../store/config'
-import { getMessages, messageStore, registerMessageSource, removeMessageSource, removeMessageSources } from '../store/message'
+import { getMessages, messageStore, migrateMessageSource, registerMessageSource, removeMessageSource, removeMessageSources } from '../store/message'
 import type { EmPickedFile, EmPickedImage, EmPickedVideo } from '../platform'
 import type { EmMessageHandler, EmMessageItem, EmMessageModifiedInfo, EmPinnedMessageItem, EmQuoteInfo, EmStreamInfo } from '../types'
 import { isStreamTerminal } from '../utils/stream'
@@ -382,6 +383,24 @@ export class EmMessageDomain {
       this.notifyStream(existing)
       return
     }
+    // 通话记录按 callId 去重合并：被叫侧结束通话时会先插入本地气泡（不依赖主叫版本），
+    // 若主叫随后也发来同 callId 的服务端 rtcCallRecord，原地升级为服务端消息（保留稳定 localId）
+    const recordCallId = callRecordIdOf(item)
+    if (recordCallId !== '') {
+      const matched = getMessages(item.conversationId).find((m) => callRecordIdOf(m) === recordCallId)
+      if (matched != null) {
+        if (item.id !== '' && matched.id !== item.id) {
+          const localId = matched.localId
+          migrateMessageSource(item.localId, localId)
+          Object.assign(matched, item)
+          matched.localId = localId
+          this.notify(matched)
+        } else if (item.localId !== matched.localId) {
+          removeMessageSource(item.localId)
+        }
+        return
+      }
+    }
     this.appendMessage(item)
     this.notify(item)
   }
@@ -553,7 +572,7 @@ export class EmMessageDomain {
     } else if (item.type === MESSAGE_TYPE.FILE) {
       text = item.fileName !== '' ? `${t('message.file')}${item.fileName}` : t('message.file')
     } else if (item.type === MESSAGE_TYPE.CUSTOM) {
-      text = t('message.custom')
+      text = customMessagePreviewOf(item.customEvent, item.customParams, item.ext, t)
     } else if (item.type === MESSAGE_TYPE.MULTI_BODY) {
       text = multiBodyPreviewOf(item.segments ?? [], t)
     } else if (item.type !== MESSAGE_TYPE.TEXT) {
@@ -863,27 +882,49 @@ export class EmMessageDomain {
       messageStore.hasMoreByConversationId[conversationId] = true
       requestPageSize = Math.max(pageSize, CONVERSATION_MESSAGE_RETAIN_LIMIT)
     }
-    const cursor = messageStore.cursorByConversationId[conversationId] ?? ''
-    const page = await chatManager.getHistoryMessages({
-      conversationId,
-      conversationType: chatType,
-      cursor,
-      pageSize: requestPageSize,
-      searchDirection: 'up'
-    })
-    // 登出/换账号后回来的旧请求：丢弃，不写游标/消息
-    if (epoch !== this.sessionEpoch) return
-    messageStore.cursorByConversationId[conversationId] = page.cursor
-    messageStore.hasMoreByConversationId[conversationId] = page.hasMore
     const list = getMessages(conversationId)
     const existing: Record<string, boolean> = {}
     list.forEach((m) => { existing[m.id] = true })
-    const older = page.items
-      .filter((m) => (m.type as string) !== 'cmd')   // wire 边界：typing 等 cmd 信号不进消息列表
-      .map((m) => this.toMessageItem(m as Message))
-      .filter((m) => !existing[m.id])
-    messageStore.messagesByConversationId[conversationId] = [...older, ...list].sort((a, b) => a.time - b.time)
-    ensureUserInfos(older.map((m) => m.from))
+    const collected: EmMessageItem[] = []
+    let cursor = messageStore.cursorByConversationId[conversationId] ?? ''
+    // 若整页都是被过滤的 cmd / 通话邀请信令，最多继续翻 3 页补齐可见消息，避免出现「暂无消息」假空态
+    for (let round = 0; round < 3; round++) {
+      const page = await chatManager.getHistoryMessages({
+        conversationId,
+        conversationType: chatType,
+        cursor,
+        pageSize: requestPageSize,
+        searchDirection: 'up'
+      })
+      // 登出/换账号后回来的旧请求：丢弃，不写游标/消息
+      if (epoch !== this.sessionEpoch) return
+      cursor = page.cursor
+      messageStore.cursorByConversationId[conversationId] = page.cursor
+      messageStore.hasMoreByConversationId[conversationId] = page.hasMore
+      const batch = page.items
+        .filter((m) => (m.type as string) !== 'cmd' && !isCallInviteSignalMessage(m as Message))
+        .map((m) => this.toMessageItem(m as Message))
+        .filter((m) => !existing[m.id])
+      batch.forEach((m) => {
+        existing[m.id] = true
+        collected.push(m)
+      })
+      if (collected.length > 0 || !page.hasMore || cursor === '') {
+        break
+      }
+    }
+    const serverCallIds: Record<string, boolean> = {}
+    collected.forEach((m) => {
+      const cid = callRecordIdOf(m)
+      if (cid !== '') serverCallIds[cid] = true
+    })
+    const retainedList = list.filter((m) => {
+      if (m.id !== '') return true
+      const cid = callRecordIdOf(m)
+      return cid === '' || !serverCallIds[cid]
+    })
+    messageStore.messagesByConversationId[conversationId] = [...collected, ...retainedList].sort((a, b) => a.time - b.time)
+    ensureUserInfos(collected.map((m) => m.from))
   }
 
   // 已读回执：批量回执该会话内对端消息（serverId，最多 50 条），对方经 onMessageReadReceipts 收到。
@@ -1183,6 +1224,7 @@ export class EmMessageDomain {
     if (epoch !== this.sessionEpoch || pinnedEpoch !== this.pinnedEpochByConversationId[conversationId]) return
     const pinnedIds: Record<string, boolean> = {}
     const items: EmPinnedMessageItem[] = result.items
+      .filter((s) => !isCallInviteSignalMessage(s.message))
       .map((s) => {
         pinnedIds[s.messageId] = true
         return { message: this.toMessageItem(s.message), pinnedAt: s.pinnedAt, operatorId: s.operatorId ?? '' }
@@ -1454,6 +1496,62 @@ export class EmMessageDomain {
     }
     this.appendMessage(item)
     this.notify(item)
+  }
+
+  // 本地自定义消息（如被叫侧通话结束即时气泡）：不发服务端，可指定发送方 from（from !== self 时展示在对方侧）；
+  // 若为 rtcCallRecord 且同会话已存在相同 callId 的消息则直接复用，避免主被叫双端重复出现两条气泡
+  insertLocalCustom(
+    conversationId: string,
+    chatType: ConversationTypeValue,
+    from: string,
+    event: string,
+    params?: Record<string, string>,
+    ext?: Record<string, unknown>
+  ): EmMessageItem | null {
+    if (conversationId === '' || event === '') {
+      return null
+    }
+    const sender = from !== '' ? from : connectionStore.userId
+    const item: EmMessageItem = {
+      id: '',
+      localId: `em-custom-${Date.now()}-${nextLocalSeq()}`,
+      conversationId,
+      chatType,
+      type: MESSAGE_TYPE.CUSTOM,
+      text: '',
+      url: '',
+      thumbUrl: '',
+      originalUrl: '',
+      isGif: false,
+      width: 0,
+      height: 0,
+      time: Date.now(),
+      from: sender,
+      to: chatType === CONVERSATION_TYPE.GROUP_CHAT ? conversationId : connectionStore.userId,
+      self: sender === connectionStore.userId,
+      status: MESSAGE_STATUS.SENT,
+      quote: null,
+      duration: 0,
+      fileName: '',
+      fileSize: 0,
+      ext: ext != null ? { ...ext } : {},
+      rawType: MESSAGE_TYPE.CUSTOM,
+      customEvent: event,
+      customParams: params != null ? { ...params } : {}
+    }
+    const recordCallId = callRecordIdOf(item)
+    if (recordCallId !== '') {
+      const matched = getMessages(conversationId).find((m) => callRecordIdOf(m) === recordCallId)
+      if (matched != null) {
+        return matched
+      }
+    }
+    const stored = this.appendMessage(item)
+    if (stored != null) {
+      ensureUserInfos([stored.from])
+      this.notify(stored)
+    }
+    return stored
   }
 
   toMessageItem(message: Message): EmMessageItem {

@@ -261,6 +261,9 @@
 	import { clearPhoneCredentials, getPhoneCredentials, savePhoneCredentials, clearLoginCredentials, getLoginCredentials, saveLoginCredentials } from '@/common/account-state'
 	import { getDemoVersion } from '@/common/app-version'
 	import { CAPTCHA_PREFIX, CAPTCHA_SCENE_ID, CAPTCHA_SECRET, DEFAULT_APP_KEY } from '@/common/config'
+	// #ifdef APP-ANDROID || APP-IOS
+	import { detachCallKit, ensureCallKitAttached } from '@/common/callkit'
+	// #endif
 	import { tokenExpiredHandler, tokenWillExpireHandler } from '@/common/token-renewal'
 	import { DevConfig, getDevConfig, getEffectiveAppKey, getPersistEnabled, setDevConfig, setPersistEnabled } from '@/common/dev-config'
 	import { EmKit, getLogLevel, UIKIT_VERSION, useLocale, createLogger, checkNetworkOnce, subscribeNetworkStatus } from '@/uni_modules/easemob-uikit-uni/libs'
@@ -382,6 +385,9 @@
 	async function tryAutoLogin(): Promise<void> {
 		if (EmKit.state.userId !== '') {
 			loginLogger.info('auto login skipped: active session')
+			// #ifdef APP-ANDROID || APP-IOS
+			await ensureCallKitAttached()
+			// #endif
 			uni.reLaunch({ url: '/pages/conversation/conversation' })
 			return
 		}
@@ -636,6 +642,9 @@
 		const start = Date.now()
 		if (EmKit.state.appkey !== '' && EmKit.state.appkey !== appkey) {
 			loginLogger.info('IM appkey changed, logout previous session')
+			// #ifdef APP-ANDROID || APP-IOS
+			await detachCallKit()
+			// #endif
 			try {
 				await EmKit.logout()
 			} catch (e) {}
@@ -653,6 +662,9 @@
 		loginLogger.info('IM login started')
 		await EmKit.login({ userId: id, token: credential })
 		loginLogger.info('IM login succeeded:', `${Date.now() - start}ms`)
+		// #ifdef APP-ANDROID || APP-IOS
+		await ensureCallKitAttached()
+		// #endif
 		// 免输入自动登录凭证：登录成功即落盘，启动页据此直连
 		saveLoginCredentials(id, credential)
 		uni.reLaunch({

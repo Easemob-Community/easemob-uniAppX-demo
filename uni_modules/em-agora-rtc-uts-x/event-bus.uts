@@ -1,0 +1,47 @@
+export type RtcEventListener = (data : UTSJSONObject, event : string) => void
+export type RtcUnsubscribe = () => void
+
+/** 原生单监听器之上的多订阅事件总线。 */
+export class RtcEventBus {
+  private listeners = new Map<string, RtcEventListener[]>()
+
+  on(event : string, callback : RtcEventListener) : RtcUnsubscribe {
+    let callbacks = this.listeners.get(event)
+    if (callbacks == null) {
+      callbacks = [] as RtcEventListener[]
+      this.listeners.set(event, callbacks)
+    }
+    if (callbacks.indexOf(callback) < 0) callbacks.push(callback)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      this.off(event, callback)
+    }
+  }
+
+  off(event : string, callback : RtcEventListener | null = null) : void {
+    const callbacks = this.listeners.get(event)
+    if (callbacks == null) return
+    if (callback == null) {
+      this.listeners.delete(event)
+      return
+    }
+    const index = callbacks.indexOf(callback)
+    if (index >= 0) callbacks.splice(index, 1)
+    if (callbacks.length == 0) this.listeners.delete(event)
+  }
+
+  dispatch(event : string, data : UTSJSONObject) : void {
+    const callbacks = this.listeners.get(event)
+    if (callbacks == null) return
+    // 使用副本，允许监听器在回调中安全退订。
+    callbacks.slice(0).forEach((callback : RtcEventListener) => {
+      try {
+        callback(data, event)
+      } catch (error) {
+        console.error(`[agora-rtc] ${event} listener failed`, error)
+      }
+    })
+  }
+}

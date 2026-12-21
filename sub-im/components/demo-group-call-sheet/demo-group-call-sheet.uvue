@@ -1,0 +1,121 @@
+<template>
+	<em-select-contact
+		:show="show"
+		:items="items"
+		:select-mode="SELECT_CONTACT_MODE.MULTIPLE"
+		:title="sheetTitle"
+		:submitting="submitting"
+		@update:show="onUpdateShow"
+		@confirm="onConfirm"
+	/>
+</template>
+
+<script setup>
+	import { computed, watch } from 'vue'
+	import {
+		avatarOf,
+		EmKit,
+		groupMemberDisplayNameOf,
+		groupStore,
+		SELECT_CONTACT_MODE,
+		useLocale
+	} from '@/uni_modules/easemob-uikit-uni/libs'
+	import type { EmSelectContactItem } from '@/uni_modules/easemob-uikit-uni/libs'
+	import type { CallMediaKind } from '@/common/callkit'
+
+	interface Props {
+		show: boolean
+		groupId: string
+		media: CallMediaKind
+		submitting?: boolean
+	}
+
+	const props = withDefaults(defineProps<Props>(), {
+		submitting: false
+	})
+
+	const emit = defineEmits<{
+		(e: 'update:show', value: boolean): void
+		(e: 'confirm', userIds: string[]): void
+	}>()
+
+	defineOptions({ styleIsolation: 'app-and-page' })
+
+	const { t } = useLocale()
+	const MAX_MEMBER_PAGES = 10
+	const MEMBER_PAGE_SIZE = 200
+	let loadGeneration = 0
+
+	const sheetTitle = computed(() =>
+		props.media === 'video'
+			? t('demo.chat.call.selectGroupVideoMembers')
+			: t('demo.chat.call.selectGroupAudioMembers')
+	)
+
+	const items = computed<EmSelectContactItem[]>(() => {
+		const selfId = EmKit.state.userId
+		const members = groupStore.memberMapByGroupId[props.groupId] ?? []
+		return members
+			.filter((m) => m.userId !== '' && m.userId !== selfId)
+			.map((m) => ({
+				userId: m.userId,
+				name: groupMemberDisplayNameOf(props.groupId, m.userId),
+				avatar: m.avatar != null && m.avatar !== '' ? m.avatar : avatarOf(m.userId)
+			}))
+	})
+
+	async function ensureAllGroupMembersLoaded(targetGroupId: string): Promise<void> {
+		if (targetGroupId === '') return
+		const generation = ++loadGeneration
+		if (groupStore.infoByGroupId[targetGroupId] == null) {
+			EmKit.getGroupInfo(targetGroupId).catch(() => {})
+		}
+		try {
+			await EmKit.getGroupMemberList(targetGroupId, undefined, MEMBER_PAGE_SIZE)
+			let page = 1
+			while (
+				page < MAX_MEMBER_PAGES &&
+				props.show &&
+				props.groupId === targetGroupId &&
+				generation === loadGeneration &&
+				groupStore.memberHasMoreByGroupId[targetGroupId] === true
+			) {
+				const cursor = groupStore.memberCursorByGroupId[targetGroupId] ?? ''
+				if (cursor === '') break
+				await EmKit.getGroupMemberList(targetGroupId, cursor, MEMBER_PAGE_SIZE)
+				page += 1
+			}
+			if (!props.show || props.groupId !== targetGroupId || generation !== loadGeneration) return
+			if (items.value.length === 0) {
+				uni.showToast({ title: t('demo.chat.call.noGroupMembers'), icon: 'none' })
+			}
+		} catch {
+			if (!props.show || props.groupId !== targetGroupId || generation !== loadGeneration) return
+			if (items.value.length === 0) {
+				uni.showToast({ title: t('demo.chat.call.loadMembersFailed'), icon: 'none' })
+			}
+		}
+	}
+
+	watch(
+		() => [props.show, props.groupId] as const,
+		([visible, targetGroupId]) => {
+			if (!visible) {
+				loadGeneration += 1
+				return
+			}
+			void ensureAllGroupMembersLoaded(targetGroupId)
+		},
+		{ immediate: true }
+	)
+
+	function onUpdateShow(next: boolean): void {
+		if (props.submitting) return
+		emit('update:show', next)
+	}
+
+	function onConfirm(userIds: string[]): void {
+		if (props.submitting || userIds.length === 0) return
+		emit('confirm', userIds)
+	}
+</script>

@@ -90,6 +90,9 @@
 	import { clearLoginCredentials, clearPhoneCredentials, getPhoneCredentials, getSignature, saveSignature } from '@/common/account-state'
 	import type { PhoneCredentials } from '@/common/account-state'
 	import { APP_SERVER_URL } from '@/common/config'
+	// #ifdef APP-ANDROID || APP-IOS
+	import { detachCallKit, setCallUserProfile } from '@/common/callkit'
+	// #endif
 	import { compressAvatarImage } from '@/common/image-compression'
 	import { demoPrimaryColorStyle } from '@/common/theme-style'
 	import {
@@ -226,6 +229,9 @@
 			if (editField.value === 'nickname') {
 				await mgr.updateOwnInfoByAttribute('nickname', trimmed)
 				cacheOwnNickname(id, trimmed)
+				// #ifdef APP-ANDROID || APP-IOS
+				setCallUserProfile(id, { nickname: trimmed })
+				// #endif
 			} else {
 				await mgr.updateOwnInfoByAttribute('sign', trimmed)
 				signature.value = trimmed
@@ -271,6 +277,9 @@
 			const mgr = await userInfoManager()
 			await mgr.updateOwnInfoByAttribute('avatarUrl', avatarUrl)
 			mergeUserInfo({ userId: id, nickname: '', avatarUrl } as EmUserInfo)
+			// #ifdef APP-ANDROID || APP-IOS
+			setCallUserProfile(id, { avatarURL: avatarUrl })
+			// #endif
 			uni.showToast({ title: t('demo.settings.saveSuccess'), icon: 'none' })
 		} catch (e) {
 			console.error(`[avatar] ${stage} failed:`, e)
@@ -285,17 +294,27 @@
 	const busy = ref(false)
 
 	// 登出会清空 uikit store，未读数归零触发角标自动移除
+	async function performLogoutCleanup(): Promise<void> {
+		try {
+			// #ifdef APP-ANDROID || APP-IOS
+			await detachCallKit()
+			// #endif
+			await EmKit.logout()
+		} catch (e) {
+		} finally {
+			clearPhoneCredentials()
+			clearLoginCredentials()
+			uni.reLaunch({ url: '/pages/login/login' })
+		}
+	}
+
 	async function doLogout(): Promise<void> {
 		if (busy.value) return
 		busy.value = true
 		try {
-			await EmKit.logout()
-		} catch (e) {
+			await performLogoutCleanup()
 		} finally {
 			busy.value = false
-			clearPhoneCredentials()
-			clearLoginCredentials()
-			uni.reLaunch({ url: '/pages/login/login' })
 		}
 	}
 
@@ -330,8 +349,8 @@
 		busy.value = true
 		try {
 			await deleteAccount(cred.phoneNumber, cred.chatToken)
-			// 注销成功后复用退出登录的完整清理逻辑
-			await doLogout()
+			// 注销成功后复用退出登录的完整清理逻辑（不重复命中 busy 守卫，确保 detachCallKit 与 logout 执行）
+			await performLogoutCleanup()
 		} catch (e) {
 			uni.showToast({ title: e instanceof Error ? e.message : t('demo.settings.account.deleteAccountFailed'), icon: 'none' })
 		} finally {

@@ -279,6 +279,8 @@ export default {
   'message.file': '[File]',
   'message.cmd': '[Command]',
   'message.custom': '[Custom]',
+  'message.call.audio': '[Voice Call]',
+  'message.call.video': '[Video Call]',
   'message.multiBody': '[Composite Message]',
   'message.location': '[Location]',
   'message.unsupported': '[Unsupported message]',

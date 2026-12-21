@@ -17,9 +17,10 @@ import { isPageVisible } from '../platform'
 import type { EmPickedFile, EmPickedImage, EmPickedVideo } from '../platform'
 import { bindUserInfo, ensureUserInfos } from './user-info'
 import { EmConversationDomain } from './conversation'
-import { EmMessageDomain } from './message'
+import { EmMessageDomain, mapWireChatType } from './message'
 import type { EmChatContext } from './message'
 import { getAccountEpoch, isAccountEpochCurrent } from './account'
+import { callInviteIdOf, callRecordIdOf, isCallInviteSignalMessage } from '../utils/call'
 
 const logger = createLogger('chat')
 
@@ -46,6 +47,19 @@ export class EmChat {
           this.messages.onCmdMessage(message)
           return
         }
+        // CallKit 呼叫邀请文本信令由通话层消费，不进聊天消息流；若用户正处于该会话则顺手清未读，否则记录待抵消未读
+        if (isCallInviteSignalMessage(message)) {
+          const convId = message.conversationId !== '' ? message.conversationId : this.messages.peerOf(message)
+          const chatType = mapWireChatType(message.conversationType as string)
+          if (message.from !== connectionStore.userId) {
+            if (convId === this.conversations.currentConversationId && isPageVisible()) {
+              this.conversations.clearUnread(convId, chatType)
+            } else {
+              this.conversations.noteIncomingCallInviteUnread(convId, callInviteIdOf(message))
+            }
+          }
+          return
+        }
         const item = this.messages.toMessageItem(message)
         // 统一入口含流式丢片补偿：同 msgServerId 的流式副本存在时用完整消息覆盖并收敛终态
         this.messages.ingestIncoming(item)
@@ -64,6 +78,11 @@ export class EmChat {
         if (!item.self && item.conversationId === this.conversations.currentConversationId && isPageVisible()) {
           this.conversations.clearUnread(item.conversationId, item.chatType)
           this.messages.sendReadReceipts(item.conversationId, item.chatType).catch(() => {})
+        } else if (!item.self) {
+          const recordCallId = callRecordIdOf(item)
+          if (recordCallId !== '') {
+            this.conversations.consumePairedCallRecordUnread(item.conversationId, recordCallId, item.id)
+          }
         }
       },
       // 流式消息（AI 流式输出）：分片合并 / 合批写 store 全部收口消息域；
@@ -268,6 +287,22 @@ export class EmChat {
   // 系统提示消息（本地灰条，不发服务端）：多场景通用入口（交易状态/医疗提示/转接通知）
   insertLocalNotice(conversationId: string, chatType: ConversationTypeValue, text: string): void {
     this.messages.insertLocalNotice(conversationId, chatType, text)
+  }
+
+  // 本地自定义卡片消息（不发服务端）：用于被叫侧通话记录等无需发网但需在消息流展示的气泡
+  insertLocalCustom(
+    conversationId: string,
+    chatType: ConversationTypeValue,
+    from: string,
+    event: string,
+    params?: Record<string, string>,
+    ext?: Record<string, unknown>
+  ): EmMessageItem | null {
+    const item = this.messages.insertLocalCustom(conversationId, chatType, from, event, params, ext)
+    if (item != null) {
+      this.conversations.syncMessageSummary(conversationId)
+    }
+    return item
   }
 
   // 群系统通知别名（群域事件与建群链路沿用）；等价 insertLocalNotice(groupId, groupChat, text)

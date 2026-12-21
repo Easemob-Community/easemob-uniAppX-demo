@@ -1,0 +1,256 @@
+<template>
+	<view class="page">
+		<view v-if="view.visible" class="stage-wrap" :style="stageStyle">
+			<em-call-stage :view="view" :theme="theme" @accept="onAccept" @refuse="onRefuse" @hangup="onHangup"
+				@audio-changed="onAudioChanged" @video-changed="onVideoChanged" @media-command-failed="onMediaCommandFailed"
+				@rtc-report="onRtcReport" @error="onError" />
+		</view>
+
+		<view v-else class="fallback">
+			<text class="fallback-title">{{ failure ? '通话页无法打开' : '正在准备通话…' }}</text>
+			<text v-if="failure" class="fallback-tip">{{ failure }}</text>
+			<view v-if="failure" class="fallback-btn" @click="goBack">
+				<text class="fallback-btn-text">返回</text>
+			</view>
+		</view>
+	</view>
+</template>
+
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { onBackPress, onLoad, onUnload } from '@dcloudio/uni-app'
+import EmCallStage from '@/uni_modules/em-callkit-app-x/components/em-call-stage/em-call-stage.uvue'
+
+const VIEW_EVENT = 'em-callkit:view'
+const ACTION_EVENT = 'em-callkit:action'
+
+function emptyView(): Record<string, any> {
+	return {
+		visible: false,
+		callId: '',
+		appId: '',
+		channelName: '',
+		token: '',
+		uid: 0,
+		mediaType: 'audio',
+		callDirection: 'outgoing',
+		ringing: false,
+		shouldJoin: false,
+		groupMode: false,
+		groupId: '',
+		groupName: '',
+		remoteName: '',
+		remoteAvatar: '',
+		groupParticipants: [],
+		groupRtcProfiles: {},
+		groupWaiting: false,
+		initialAudioMuted: false,
+		initialVideoMuted: false,
+		audioMuted: false,
+		videoMuted: false,
+		audioCommandId: 0,
+		videoCommandId: 0
+	}
+}
+
+const view = ref<Record<string, any>>(emptyView())
+const failure = ref('')
+const safeTop = ref(0)
+const pageCallId = ref('')
+const closing = ref(false)
+const ending = ref(false)
+const closedReported = ref(false)
+let readyTimer: ReturnType<typeof setTimeout> | null = null
+
+const theme = {
+	backgroundColor: '#0b0b0f',
+	textColor: '#ffffff',
+	mutedTextColor: 'rgba(255, 255, 255, 0.72)',
+	accentColor: '#4d7cfe',
+	dangerColor: '#ff3b30',
+	placeholderBackgroundColor: '#1b1e25'
+}
+const stageStyle = computed(() => ({ paddingTop: safeTop.value + 'px' }))
+
+function handleView(next: any) {
+	if (closing.value || !next || typeof next !== 'object') return
+	if (pageCallId.value) {
+		if (next.callId && next.callId !== pageCallId.value) return
+		if (next.visible && next.callId !== pageCallId.value) return
+	} else if (next.visible) {
+		if (typeof next.callId !== 'string' || !next.callId) return
+		pageCallId.value = next.callId
+	}
+	view.value = next
+	if (next.visible) {
+		failure.value = ''
+		clearReadyTimer()
+	} else if (pageCallId.value) {
+		finish()
+	}
+}
+
+function sendAction(type: string, payload: Record<string, any> = {}) {
+	if (type === 'ready') {
+		if (!closing.value) (uni as any).$emit(ACTION_EVENT, { type })
+		return
+	}
+	if (!pageCallId.value || (payload.callId && payload.callId !== pageCallId.value)) return
+	if (type !== 'closed' && (closing.value || ending.value)) return
+	if (type === 'refuse' || type === 'hangup' || type === 'back') ending.value = true
+	;(uni as any).$emit(ACTION_EVENT, { ...payload, type, callId: pageCallId.value })
+}
+
+function endCall(type: string, payload: Record<string, any> = {}) {
+	if (closing.value || ending.value || !pageCallId.value ||
+		(payload.callId && payload.callId !== pageCallId.value)) return
+	sendAction(type, payload)
+}
+
+function reportClosed() {
+	if (closedReported.value) return
+	closedReported.value = true
+	sendAction('closed')
+}
+
+function clearReadyTimer() {
+	if (!readyTimer) return
+	clearTimeout(readyTimer)
+	readyTimer = null
+}
+
+function onAccept(payload: any) {
+	sendAction('accept', payload || {})
+}
+function onRefuse(payload: any) {
+	endCall('refuse', payload || {})
+}
+function onHangup(payload: any) {
+	endCall('hangup', payload || {})
+}
+function onAudioChanged(payload: any) {
+	const commandId = Number(payload && payload.commandId) || 0
+	sendAction('audio-muted', {
+		muted: Boolean(payload && payload.muted),
+		...(commandId > 0 ? { commandId } : {})
+	})
+}
+function onVideoChanged(payload: any) {
+	const commandId = Number(payload && payload.commandId) || 0
+	sendAction('video-muted', {
+		muted: Boolean(payload && payload.muted),
+		...(commandId > 0 ? { commandId } : {})
+	})
+}
+function onMediaCommandFailed(payload: any) {
+	if (!payload || (payload.kind !== 'audio' && payload.kind !== 'video')) return
+	sendAction('media-command-failed', {
+		kind: payload.kind,
+		commandId: Number(payload.commandId) || 0,
+		error: String(payload.error || '原生媒体命令失败')
+	})
+}
+function onRtcReport(report: any) {
+	if (report && typeof report.type === 'string') sendAction('rtc-event', { report })
+}
+function onError(error: any) {
+	console.error('[CallPage] 通话页错误', error)
+}
+function finish() {
+	if (closing.value) return
+	closing.value = true
+	clearReadyTimer()
+	reportClosed()
+	;(uni as any).navigateBack()
+}
+function goBack() {
+	finish()
+}
+
+watch(() => view.value.visible, (next) => {
+	if (!next) finish()
+})
+
+onLoad(() => {
+	try {
+		const info = (uni as any).getSystemInfoSync()
+		safeTop.value = Number(info && info.statusBarHeight) || 0
+	} catch (error) {
+		safeTop.value = 0
+	}
+	;(uni as any).$on(VIEW_EVENT, handleView)
+	sendAction('ready')
+	readyTimer = setTimeout(() => {
+		if (!view.value.visible && !failure.value) {
+			failure.value = '宿主未推送通话数据，请确认已初始化 CallKit 并挂载 attachCallStageHost'
+		}
+	}, 3000)
+})
+
+onBackPress(() => {
+	if (!view.value.visible) return false
+	endCall('back')
+	return true
+})
+
+onUnload(() => {
+	clearReadyTimer()
+	;(uni as any).$off(VIEW_EVENT, handleView)
+	closing.value = true
+	reportClosed()
+})
+</script>
+
+<style>
+.page {
+	flex: 1;
+	flex-direction: column;
+	background-color: #0b0b0f;
+}
+
+.stage-wrap {
+	flex: 1;
+	flex-direction: column;
+}
+
+.fallback {
+	flex: 1;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	padding-left: 32px;
+	padding-right: 32px;
+}
+
+.fallback-title {
+	font-size: 17px;
+	color: #ffffff;
+	text-align: center;
+}
+
+.fallback-tip {
+	margin-top: 10px;
+	font-size: 13px;
+	color: rgba(255, 255, 255, 0.6);
+	line-height: 20px;
+	text-align: center;
+}
+
+.fallback-btn {
+	margin-top: 26px;
+	height: 46px;
+	padding-left: 36px;
+	padding-right: 36px;
+	border-radius: 23px;
+	background-color: #4d7cfe;
+	align-items: center;
+	justify-content: center;
+}
+
+.fallback-btn-text {
+	font-size: 15px;
+	color: #ffffff;
+	line-height: 20px;
+	text-align: center;
+}
+</style>

@@ -16,6 +16,15 @@ export function removeMessageSource(localId: string): void {
   delete messageSourceByLocalId[localId]
 }
 
+export function migrateMessageSource(fromLocalId: string, toLocalId: string): void {
+  if (fromLocalId === '' || toLocalId === '' || fromLocalId === toLocalId) return
+  const src = messageSourceByLocalId[fromLocalId]
+  if (src != null) {
+    messageSourceByLocalId[toLocalId] = src
+    delete messageSourceByLocalId[fromLocalId]
+  }
+}
+
 export function removeMessageSources(messages: ReadonlyArray<EmMessageItem>): void {
   messages.forEach((message) => removeMessageSource(message.localId))
 }
