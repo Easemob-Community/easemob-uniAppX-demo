@@ -7,9 +7,24 @@
 	// #ifdef APP
 	import { createAttachmentProvider } from '@/common/attachment-provider'
 	// #endif
+	// #ifdef APP-ANDROID || APP-IOS
+	import { watch } from 'vue'
+	import { detachCallKit } from '@/common/callkit'
+	// #endif
 
 	const { t } = useLocale()
 	const appLogger = createLogger('app')
+
+	// #ifdef APP-ANDROID || APP-IOS
+	watch(
+		() => EmKit.state.kicked,
+		(kicked) => {
+			if (kicked === true) {
+				void detachCallKit()
+			}
+		}
+	)
+	// #endif
 
 	// #ifdef APP-ANDROID || APP-HARMONY
 	let firstBackTime = 0

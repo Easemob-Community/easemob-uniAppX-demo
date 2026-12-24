@@ -458,6 +458,7 @@ import type { ConversationTypeValue, MessageMenuKeyValue } from '../../../libs/c
 import { EmKit, PLATFORM_CAPABILITIES, canPickAttachment, chooseImage, chooseVideo, copyText, downloadAttachment, getCameraAuthorizeState, isAlbumAuthDenied, canOpenAuthorizeSetting, openAppAuthorizeSetting, pickAttachments, previewImage, stopAudio } from '../../../libs'
 import type { EmCameraAuthorizeState, EmPickedFile } from '../../../libs'
 import { filterActiveMentions } from '../../../libs/utils/mention'
+import { customMessagePreviewOf } from '../../../libs/utils/call'
 import { errorCodeOf, sendFailureKeyOf, sendFailureKeyOfCode } from '../../../libs/utils/error'
 import type { EmActionSheetAction, EmAvatarShape, EmChatComposerPanel, EmChatComposerPanelKind, EmChatComposerTouchEvent, EmInputFeatures, EmMessageItem, EmMessageMenuExtra, EmMessageStatusKind, EmPinnedMessageItem, EmPinnedRow, EmQuickReply, EmQuickReplyMode, EmQuoteInfo, EmSenderNameMode, EmUserPresentation, EmWatermarkOptions, MentionContact } from '../../../libs/types'
 import { messageStore } from '../../../libs/store/message'
@@ -1862,7 +1863,7 @@ function pinnedPreviewOf(item: EmPinnedMessageItem): string {
   } else if (m.type === MESSAGE_TYPE.FILE) {
     text = m.fileName !== '' ? m.fileName : t('message.file')
   } else if (m.type === MESSAGE_TYPE.CUSTOM) {
-    text = t('message.custom')
+    text = customMessagePreviewOf(m.customEvent, m.customParams, m.ext, t)
   } else if (m.type === MESSAGE_TYPE.MULTI_BODY) {
     text = multiBodyPreviewOf(m.segments ?? [], t)
   }
@@ -1927,7 +1928,7 @@ const messageSummary = computed(() => {
   if (m.type === MESSAGE_TYPE.AUDIO) return t('message.audio')
   if (m.type === MESSAGE_TYPE.VIDEO) return t('message.video')
   if (m.type === MESSAGE_TYPE.FILE) return m.fileName !== '' ? m.fileName : t('message.file')
-  if (m.type === MESSAGE_TYPE.CUSTOM) return t('message.custom')
+  if (m.type === MESSAGE_TYPE.CUSTOM) return customMessagePreviewOf(m.customEvent, m.customParams, m.ext, t)
   if (m.type === MESSAGE_TYPE.MULTI_BODY) return multiBodyPreviewOf(m.segments ?? [], t)
   return t('message.unsupported')
 })
@@ -1949,7 +1950,7 @@ const messageActions = computed<EmActionSheetAction[]>(() => {
     if (m.self) {
       candidates.push({ key: MESSAGE_MENU_KEY.RESEND, text: t('message.action.resend'), icon: 'ringarrow-ccw' })
     }
-  } else {
+  } else if (m.id !== '') {
     candidates.push({ key: MESSAGE_MENU_KEY.QUOTE, text: t('message.action.quote'), icon: 'arrow-turn-left' })
     // 编辑（M2.20）：仅自己已发送的文本消息；达到编辑次数上限（SDK 约束）置灰
     if (m.self && m.type === MESSAGE_TYPE.TEXT && m.status === MESSAGE_STATUS.SENT) {

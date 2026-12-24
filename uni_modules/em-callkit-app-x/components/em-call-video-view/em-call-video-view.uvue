@@ -1,0 +1,98 @@
+<template>
+  <view class="em-call-video-view">
+    <agora-video-view
+      ref="nativeVideo"
+      :render-mode="renderMode"
+      :render-type="renderType"
+      :corner-radius="cornerRadius"
+      @bind-error="onBindError"
+    />
+  </view>
+</template>
+
+<script setup lang="ts">
+  import { ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
+  import AgoraVideoView from '@/uni_modules/em-agora-rtc-uts-x/components/agora-video-view/agora-video-view.uvue'
+
+  const props = withDefaults(defineProps<{
+    uid?: number | string
+    renderMode?: string
+    renderType?: string
+    cornerRadius?: number
+    active?: boolean
+  }>(), {
+    uid: 0,
+    renderMode: 'hidden',
+    renderType: 'texture',
+    cornerRadius: 0,
+    active: true
+  })
+
+  const emit = defineEmits<{
+    (e: 'bind-error', detail: any): void
+  }>()
+
+  const nativeVideo = ref<any>(null)
+  let nativeBindErrorObserved = false
+
+  function normalizeUid(): number | null {
+    const value = Number(props.uid)
+    if (!Number.isInteger(value) || value < 0 || value > 2147483647) return null
+    return value
+  }
+
+  function bindVideo(uid: number | null): number {
+    if (uid === null) {
+      // uid 非法时必须让宿主感知，否则只会得到一块永久黑屏
+      emit('bind-error', { code: -2, uid: props.uid, operation: 'bindVideo' })
+      return -2
+    }
+    const view = nativeVideo.value
+    if (!view || typeof view.bindVideo !== 'function') return -1
+    nativeBindErrorObserved = false
+    const result = view.bindVideo(uid)
+    // em-agora-rtc-uts-x 1.1.1+ 的 agora-video-view 内部已同步触发 @bind-error，避免双倍上报。
+    if (!nativeBindErrorObserved && typeof result === 'number' && result !== 0) {
+      emit('bind-error', { code: result, uid, operation: 'bindVideo' })
+    }
+    nativeBindErrorObserved = false
+    return result
+  }
+
+  function unbindVideo(): number {
+    const view = nativeVideo.value
+    if (!view || typeof view.unbindVideo !== 'function') return -1
+    return view.unbindVideo()
+  }
+
+  function refresh() {
+    if (!props.active) {
+      unbindVideo()
+      return
+    }
+    nextTick(() => bindVideo(normalizeUid()))
+  }
+
+  function onBindError(detail: any) {
+    nativeBindErrorObserved = true
+    emit('bind-error', detail)
+  }
+
+  watch(() => props.uid, refresh)
+  watch(() => props.active, (value) => {
+    if (value) refresh()
+    else unbindVideo()
+  })
+
+  onMounted(refresh)
+  onUnmounted(unbindVideo)
+
+  defineExpose({ bindVideo, unbindVideo, refresh })
+</script>
+
+<style scoped>
+  .em-call-video-view {
+    flex: 1;
+    overflow: hidden;
+  }
+</style>

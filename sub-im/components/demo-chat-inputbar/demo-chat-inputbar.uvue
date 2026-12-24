@@ -1,0 +1,367 @@
+<template>
+	<view :class="ns.b()" :style="safeAreaFillStyle">
+		<em-quick-reply-bar
+			v-if="scope.quickReplies.length > 0 && !scope.disabled"
+			:items="scope.quickReplies"
+			@select="onQuickReply"
+		/>
+
+		<view v-if="scope.editing != null" :class="ns.e('editbar')">
+			<EmIcon name="rect-pencil" :size="14" :class="ns.e('editbar-icon')" />
+			<view :class="ns.e('editbar-main')">
+				<text :class="ns.e('editbar-title')">{{ t('message.editing') }}</text>
+				<text :class="ns.e('editbar-preview')">{{ scope.editing.preview }}</text>
+			</view>
+			<view :class="ns.e('editbar-close')" @click="scope.cancelEdit()">
+				<EmIcon name="circle-xmark" :size="18" />
+			</view>
+		</view>
+
+		<view v-if="scope.quote != null" :class="ns.e('quotebar')">
+			<view :class="ns.e('quotebar-line')"></view>
+			<EmIcon :name="quoteIcon" :size="14" :class="ns.e('quotebar-icon')" />
+			<em-text :text-class="ns.e('quotebar-text')" :text-style="quotebarTextStyle" :class="ns.e('quotebar-host')">
+				<text :class="ns.e('quotebar-sender')">{{ quoteFrom }}</text><text :class="ns.e('quotebar-preview')">{{ quoteSuffix }}</text>
+			</em-text>
+			<view :class="ns.e('quotebar-close')" @click="scope.closeQuote()">
+				<EmIcon name="circle-xmark" :size="18" />
+			</view>
+		</view>
+
+		<view :class="ns.e('bar')">
+			<view v-if="showVoice" :class="[ns.e('tool'), ns.m('tool-first')]" @click="scope.toggleVoiceMode()">
+				<EmIcon name="mic" :size="24" :color="scope.voiceMode ? 'var(--em-primary-color)' : 'var(--em-text-primary)'" />
+			</view>
+			<view
+				v-if="scope.voiceMode"
+				:class="[ns.e('record'), scope.recording && ns.m('record-active')]"
+				@touchstart="scope.onVoiceTouchStart"
+				@touchmove="scope.onVoiceTouchMove"
+				@touchend="scope.onVoiceTouchEnd"
+				@touchcancel="scope.onVoiceTouchCancel"
+			>
+				<text :class="ns.e('record-text')">{{ scope.recording ? t('chat.voice.releaseEnd') : t('chat.voice.holdTalk') }}</text>
+			</view>
+			<EmChatMultilineInput
+				v-else-if="resolvedInputMode === CHAT_INPUT_MODE.MULTILINE"
+				v-model="draftText"
+				:focus="effectiveFocus"
+				:placeholder="inputPlaceholder"
+				:disabled="scope.disabled"
+				:confirm-send="legacyMultilineConfirmSend"
+				@update:focus="onInputFocusUpdate"
+				@submit="onSend"
+				@input-focus="scope.notifyInputFocus"
+				@input-blur="scope.notifyInputBlur"
+			/>
+			<EmChatSingleInput
+				v-else
+				v-model="draftText"
+				:focus="effectiveFocus"
+				:placeholder="inputPlaceholder"
+				:disabled="scope.disabled"
+				@submit="onSend"
+				@input-focus="scope.notifyInputFocus"
+				@input-blur="scope.notifyInputBlur"
+			/>
+			<view
+				v-if="scope.features.emoji"
+				:class="[ns.e('tool'), !showVoice && ns.m('tool-first'), scope.panel === 'emoji' && ns.m('tool-active')]"
+				@click="scope.togglePanel('emoji')"
+			>
+				<EmIcon name="circle-face" :size="24" />
+			</view>
+			<view
+				v-if="hasSendableDraft"
+				:class="[ns.e('tool'), !showVoice && !scope.features.emoji && ns.m('tool-first')]"
+				@click="onSend"
+			>
+				<EmIcon name="plane" :size="24" color="var(--em-primary-color)" />
+			</view>
+			<view
+				v-else-if="hasMediaFeatures"
+				:class="[ns.e('tool'), !showVoice && !scope.features.emoji && ns.m('tool-first'), scope.panel === 'media' && ns.m('tool-active')]"
+				@click="scope.togglePanel('media')"
+			>
+				<EmIcon name="circle-plus" :size="24" />
+			</view>
+		</view>
+
+		<view v-if="scope.panel === 'emoji'" :class="ns.e('panel')" :style="scope.panelStyle">
+			<demo-emoji-panel
+				:emojis="scope.emojis"
+				:disabled="scope.disabled"
+				:select-emoji="onEmoji"
+				:delete-emoji="onDeleteEmoji"
+				:close-panel="scope.collapsePanel"
+				:notify-disabled-tap="scope.notifyDisabledTap"
+				@select-sticker="onSelectSticker"
+			/>
+		</view>
+		<view v-else-if="scope.panel === 'media'" :class="ns.e('panel')" :style="scope.panelStyle">
+			<scroll-view scroll-y class="demo-media-scroll">
+				<view :class="[ns.e('media-grid'), 'demo-media-grid']">
+					<view
+						v-for="item in mediaItems"
+						:key="item.key"
+						:class="[ns.e('media-item'), 'demo-media-item']"
+						@click="onMediaTap(item)"
+					>
+						<view :class="ns.e('media-tile')">
+							<EmIcon :name="item.icon" :size="26" :class="ns.e('media-tile-icon')" />
+						</view>
+						<text :class="ns.e('media-label')">{{ item.text }}</text>
+					</view>
+				</view>
+			</scroll-view>
+		</view>
+
+		<view
+			:class="[ns.e('record-overlay'), scope.willCancel && ns.m('record-overlay-cancel')]"
+			:style="scope.recording ? '' : 'top: 200%;'"
+		>
+			<view :class="ns.e('record-overlay-icon')">
+				<EmIcon name="mic" :size="32" :color="scope.willCancel ? 'var(--em-primary-color)' : 'var(--em-text-primary)'" />
+			</view>
+			<text :class="[ns.e('record-duration'), scope.willCancel && ns.m('record-duration-cancel')]">{{ recordDuration }}s</text>
+			<text :class="ns.e('record-overlay-hint')">{{ scope.willCancel ? t('chat.voice.releaseToCancel') : t('chat.voice.slideUpCancel') }}</text>
+		</view>
+	</view>
+</template>
+
+<script setup>
+	import { computed, onUnmounted, ref, watch } from 'vue'
+	import EmIcon from '@/uni_modules/easemob-uikit-uni/components/em-icon/em-icon.vue'
+	import EmQuickReplyBar from '@/uni_modules/easemob-uikit-uni/components/em-quick-reply-bar/em-quick-reply-bar.vue'
+	import EmText from '@/uni_modules/easemob-uikit-uni/components/em-text/em-text.vue'
+	import EmChatSingleInput from '@/uni_modules/easemob-uikit-uni/components/em-chat-inputbar/em-chat-single-input.vue'
+	import EmChatMultilineInput from '@/uni_modules/easemob-uikit-uni/components/em-chat-inputbar/em-chat-multiline-input.vue'
+	import type { EmIconName } from '@/uni_modules/easemob-uikit-uni/components/em-icon/em-icons'
+	import {
+		canPickAttachment,
+		CHAT_INPUT_MODE,
+		getSafeAreaBottom,
+		MEDIA_PANEL_KEY,
+		useLocale,
+		useNamespace
+	} from '@/uni_modules/easemob-uikit-uni/libs'
+	import type {
+		EmChatInputBarScope,
+		EmChatInputMode,
+		EmQuickReply
+	} from '@/uni_modules/easemob-uikit-uni/libs'
+	import { quoteIconNameOf, quoteSuffixOf } from '@/uni_modules/easemob-uikit-uni/libs/utils/quote'
+	import { removeLastGrapheme } from '@/uni_modules/easemob-uikit-uni/libs/utils/unicode'
+	import type { DemoStickerItem } from '@/common/demo-stickers'
+
+	interface ExtendedScope extends EmChatInputBarScope {
+		editing?: { preview: string } | null
+		cancelEdit: () => void
+	}
+
+	interface Props {
+		scope: ExtendedScope
+		showCallActions?: boolean
+		pageActive?: boolean
+	}
+
+	const props = withDefaults(defineProps<Props>(), {
+		showCallActions: true,
+		pageActive: true
+	})
+
+	const emit = defineEmits<{
+		(e: 'select-sticker', sticker: DemoStickerItem): void
+		(e: 'open-call-menu'): void
+	}>()
+
+	defineOptions({ styleIsolation: 'app-and-page' })
+
+	const ns = useNamespace('chat-inputbar')
+	const { t } = useLocale()
+	const quotebarTextStyle = 'font-size: var(--em-font-size-13); color: var(--em-text-secondary);'
+
+	// #ifdef WEB
+	const VOICE_SUPPORTED = false
+	// #endif
+	// #ifndef WEB
+	const VOICE_SUPPORTED = true
+	// #endif
+
+	// #ifdef APP-IOS
+	const LEGACY_MULTILINE_ON_SEND_RETURN = true
+	// #endif
+	// #ifndef APP-IOS
+	const LEGACY_MULTILINE_ON_SEND_RETURN = false
+	// #endif
+
+	const showVoice = computed(() => props.scope.features.voice && VOICE_SUPPORTED)
+	const hasSendableDraft = computed(() => props.scope.draft.trim() !== '')
+
+	const draftText = computed({
+		get: () => props.scope.draft,
+		set: (value: string) => props.scope.setDraft(value)
+	})
+
+	// 父壳 inputbar-shell 在无键盘无面板时用 padding-bottom 让出底部安全区，此处用负 margin + 同值 padding
+	// 让输入栏背景色（--em-input-bg）自然延伸覆盖底部安全区，保持与内置 em-chat-inputbar 视觉一致
+	const safeAreaFillStyle = computed(() => {
+		if (props.scope.keyboardLift > 0 || props.scope.panel !== 'none') return ''
+		const bottom = getSafeAreaBottom()
+		return bottom > 0 ? `margin-bottom: -${bottom}px; padding-bottom: ${bottom}px;` : ''
+	})
+
+	const effectiveFocus = ref(props.scope.inputFocus)
+	watch(
+		() => props.scope.inputFocus,
+		(next) => {
+			effectiveFocus.value = next
+		}
+	)
+
+	function onInputFocusUpdate(next: boolean): void {
+		effectiveFocus.value = next
+	}
+
+	const resolvedInputMode = computed<EmChatInputMode>(() => {
+		if (props.scope.features.inputMode != null) return props.scope.features.inputMode
+		return !props.scope.features.sendOnReturn || LEGACY_MULTILINE_ON_SEND_RETURN
+			? CHAT_INPUT_MODE.MULTILINE
+			: CHAT_INPUT_MODE.SINGLE
+	})
+	const legacyMultilineConfirmSend = computed(() => props.scope.features.inputMode == null && props.scope.features.sendOnReturn)
+	const inputPlaceholder = computed(() => props.scope.placeholder !== '' ? props.scope.placeholder : t('chat.placeholder'))
+
+	const quoteFrom = computed(() => {
+		const name = props.scope.quote?.fromName ?? ''
+		return name !== '' ? name : (props.scope.quote?.from ?? '')
+	})
+	const quoteSuffix = computed(() => quoteSuffixOf(props.scope.quote, t))
+	const quoteIcon = computed<EmIconName>(() => quoteIconNameOf(props.scope.quote?.type))
+
+	const recordDuration = ref(0)
+	const RECORD_TIMER_INTERVAL = 200
+	let recordStartedAt = 0
+	let recordTimer: ReturnType<typeof setInterval> | null = null
+
+	function stopRecordTimer(): void {
+		if (recordTimer == null) return
+		clearInterval(recordTimer)
+		recordTimer = null
+	}
+
+	watch(
+		() => props.scope.recording,
+		(active) => {
+			stopRecordTimer()
+			if (!active) return
+			recordDuration.value = 0
+			recordStartedAt = Date.now()
+			recordTimer = setInterval(() => {
+				recordDuration.value = Math.floor((Date.now() - recordStartedAt) / 1000)
+			}, RECORD_TIMER_INTERVAL)
+		}
+	)
+
+	watch(
+		() => props.pageActive,
+		(active) => {
+			if (!active && props.scope.recording) {
+				props.scope.onVoiceTouchCancel()
+			}
+		}
+	)
+
+	onUnmounted(stopRecordTimer)
+
+	function guardDisabled(): boolean {
+		if (props.scope.disabled) {
+			props.scope.notifyDisabledTap()
+			return true
+		}
+		return false
+	}
+
+	function onSend(): void {
+		if (guardDisabled()) return
+		if (props.scope.draft.trim() === '') return
+		props.scope.collapsePanel()
+		props.scope.send()
+	}
+
+	function onEmoji(emoji: string): void {
+		if (guardDisabled()) return
+		props.scope.setDraft(props.scope.draft + emoji)
+	}
+
+	function onDeleteEmoji(): void {
+		if (guardDisabled() || props.scope.draft === '') return
+		props.scope.setDraft(removeLastGrapheme(props.scope.draft))
+	}
+
+	function onSelectSticker(sticker: DemoStickerItem): void {
+		emit('select-sticker', sticker)
+	}
+
+	function onQuickReply(item: EmQuickReply): void {
+		if (guardDisabled()) return
+		props.scope.selectQuickReply(item)
+	}
+
+	interface ToolbarItem {
+		key: string
+		text: string
+		icon: EmIconName
+	}
+
+	const mediaItems = computed<ToolbarItem[]>(() => {
+		const items: ToolbarItem[] = []
+		if (props.scope.features.image) {
+			items.push({ key: MEDIA_PANEL_KEY.ALBUM, text: t('chat.media.album'), icon: 'rect-img' })
+		}
+		if (props.scope.features.camera) {
+			items.push({ key: MEDIA_PANEL_KEY.CAMERA, text: t('chat.media.camera'), icon: 'camera' })
+		}
+		if (props.scope.features.video) {
+			items.push({ key: MEDIA_PANEL_KEY.VIDEO, text: t('chat.media.video'), icon: 'video' })
+		}
+		if (props.scope.features.file && canPickAttachment()) {
+			items.push({ key: MEDIA_PANEL_KEY.FILE, text: t('chat.media.file'), icon: 'folder' })
+		}
+		// #ifdef APP-ANDROID || APP-IOS
+		if (props.showCallActions) {
+			items.push({ key: 'call', text: t('demo.chat.call.video'), icon: 'video-filled' })
+		}
+		// #endif
+		return items
+	})
+
+	const hasMediaFeatures = computed(() => mediaItems.value.length > 0)
+
+	function onMediaTap(item: ToolbarItem): void {
+		if (guardDisabled()) return
+		props.scope.collapsePanel()
+		if (item.key === 'call') {
+			emit('open-call-menu')
+			return
+		}
+		props.scope.selectMedia(item.key)
+	}
+</script>
+
+<style>
+	@import '@/uni_modules/easemob-uikit-uni/components/em-chat-inputbar/em-chat-inputbar.css';
+
+	.demo-media-scroll {
+		flex: 1;
+		height: 0;
+	}
+
+	.demo-media-grid {
+		padding-bottom: 4px;
+	}
+
+	.demo-media-item {
+		margin-bottom: 16px;
+	}
+</style>

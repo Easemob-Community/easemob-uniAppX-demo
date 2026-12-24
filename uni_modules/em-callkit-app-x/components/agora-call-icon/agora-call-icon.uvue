@@ -1,0 +1,61 @@
+<template>
+  <image class="agora-call-icon" :src="iconSource" :style="iconStyle" mode="aspectFit" />
+</template>
+
+<script setup lang="ts">
+  import { computed } from 'vue'
+  import microphone from '../../static/icons/microphone.png'
+  import microphoneOff from '../../static/icons/microphone-off.png'
+  import video from '../../static/icons/video.png'
+  import videoOff from '../../static/icons/video-off.png'
+  import cameraSwitch from '../../static/icons/camera-switch.png'
+  import speaker from '../../static/icons/speaker.png'
+  import earpiece from '../../static/icons/earpiece.png'
+  import hangup from '../../static/icons/hangup.png'
+  import accept from '../../static/icons/accept.png'
+  import collapse from '../../static/icons/collapse.png'
+  import userPlus from '../../static/icons/user-plus.png'
+  import user from '../../static/icons/user.png'
+
+  const ICONS: Record<string, string> = {
+    microphone,
+    'microphone-off': microphoneOff,
+    video,
+    'video-off': videoOff,
+    'camera-switch': cameraSwitch,
+    speaker,
+    earpiece,
+    hangup,
+    accept,
+    collapse,
+    'user-plus': userPlus,
+    user
+  }
+
+  const props = withDefaults(defineProps<{
+    name: string
+    size?: number
+  }>(), {
+    size: 28
+  })
+
+  const iconSource = computed(() => ICONS[props.name] || microphone)
+  const iconStyle = computed(() => {
+    const size = Math.max(12, Number(props.size) || 28)
+    const style: Record<string, string> = {
+      width: size + 'px',
+      height: size + 'px'
+    }
+    if (props.name === 'user') {
+      style.borderRadius = size / 2 + 'px'
+    }
+    return style
+  })
+</script>
+
+<style>
+  .agora-call-icon {
+    width: 28px;
+    height: 28px;
+  }
+</style>

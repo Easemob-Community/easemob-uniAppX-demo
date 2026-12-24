@@ -1,0 +1,960 @@
+<template>
+	<view v-if="view.visible" class="em-call-stage" :style="rootStyle">
+		<!-- 呼出等待态预览；通话页就绪后立即卸载，避免两个原生视图同时绑定 uid=0。 -->
+		<agora-video-view v-if="previewActive && !mediaReady" ref="previewVideo" :style="previewVideoStyle"
+			:uid="0" render-mode="hidden" render-type="texture" @bind-error="handlePreviewBindError" />
+
+		<agora-call-group v-if="view.groupMode && mediaReady" ref="call" :key="'group:' + componentKey" :app-id="view.appId"
+			:channel-name="view.channelName" :token="view.token" :uid="view.uid" :media-type="view.mediaType"
+			:theme="theme" :auto-join="false" :columns="groupColumns" :show-controls="!view.ringing"
+			:title="groupStageTitle" :pending-participants="pendingGroupParticipants"
+			:remote-profiles="view.groupRtcProfiles || {}"
+			:initial-audio-muted="view.audioMuted" :initial-video-muted="view.videoMuted"
+			video-orientation-mode="portrait"
+			@joined="handleJoined" @left="handleLeft" @user-joined="handleUserJoined" @user-offline="handleUserOffline"
+			@remote-audio-state-changed="handleRemoteAudioState" @remote-video-state-changed="handleRemoteVideoState"
+			@hangup="handleHangup" @error="handleError"
+			@audio-changed="handleAudioChanged" @video-changed="handleVideoChanged" />
+
+		<!-- 铃音统一由本组件播放，因此一对一组件的 ringtone-enabled 恒为 false。 -->
+		<agora-call-one-to-one v-else-if="mediaReady && !previewReleasing" ref="call" :key="'single:' + componentKey" :app-id="view.appId"
+			:channel-name="view.channelName" :token="view.token" :uid="view.uid" :media-type="view.mediaType"
+			:theme="theme" :auto-join="false" :show-calling="!showRingingCover" :ringtone-enabled="false"
+			:calling-text="callingText" :calling-hangup-text="isIncoming ? rejectText : '取消'"
+			:call-direction="view.callDirection" :ringing="view.ringing"
+			:remote-name="view.remoteName" :remote-avatar="view.remoteAvatar"
+			:initial-audio-muted="view.audioMuted" :initial-video-muted="view.videoMuted"
+			:show-controls="!view.ringing"
+			video-orientation-mode="portrait"
+			@joined="handleJoined" @left="handleLeft" @user-joined="handleUserJoined" @user-offline="handleUserOffline"
+			@remote-audio-state-changed="handleRemoteAudioState" @remote-video-state-changed="handleRemoteVideoState"
+			@hangup="handleHangup" @error="handleError"
+			@audio-changed="handleAudioChanged" @video-changed="handleVideoChanged">
+			<template #control-extra>
+				<view v-if="ringingVisible && !view.groupMode && !waiting && !showRingingCover"
+					class="ringing-actions" :style="ringingActionsRowStyle">
+					<view class="ring-action-item" @click="handleHangup">
+						<view class="ring-action-circle" :style="{ backgroundColor: colors.danger }">
+							<agora-call-icon name="hangup" :size="34" />
+						</view>
+						<text class="ring-action-label" :style="{ color: colors.text }">{{ isIncoming ? rejectText : '取消' }}</text>
+					</view>
+					<view v-if="isIncoming" class="ring-action-item" @click="accept">
+						<view class="ring-action-circle" :style="{ backgroundColor: colors.accept }">
+							<agora-call-icon name="accept" :size="32" />
+						</view>
+						<text class="ring-action-label" :style="{ color: colors.text }">{{ acceptText }}</text>
+					</view>
+				</view>
+			</template>
+		</agora-call-one-to-one>
+
+		<!-- 覆盖主叫等待与单聊/群聊来电振铃，保持同一套圆形头像与圆形图标按钮直至接听。 -->
+		<view v-if="showRingingCover" class="incoming-cover" :style="coverStyle">
+			<view v-if="previewActive" class="preview-body" :style="previewBodyStyle">
+				<view class="preview-pill">
+					<text class="preview-name" :style="{ color: colors.text }">{{ remoteLabel }}</text>
+					<text class="preview-hint" :style="{ color: colors.muted }">{{ hintText }}</text>
+				</view>
+			</view>
+			<view v-else class="cover-main" :style="coverMainStyle">
+				<view class="cover-avatar" :style="{ backgroundColor: hasRemoteAvatar ? colors.placeholder : colors.accent }">
+					<image v-if="hasRemoteAvatar" class="cover-avatar-image" :src="view.remoteAvatar"
+						mode="aspectFill" @error="remoteAvatarFailed = true" />
+					<text v-else class="cover-avatar-text" :style="{ color: colors.text }">{{ avatarInitial }}</text>
+				</view>
+				<text class="cover-name" :style="{ color: colors.text }">{{ remoteLabel }}</text>
+				<text class="cover-hint" :style="{ color: colors.muted }">{{ hintText }}</text>
+			</view>
+
+			<view v-if="!waiting" class="cover-actions" :style="coverActionsStyle">
+				<template v-if="isIncoming">
+					<view class="ring-action-item" @click="refuse">
+						<view class="ring-action-circle" :style="{ backgroundColor: colors.danger }">
+							<agora-call-icon name="hangup" :size="34" />
+						</view>
+						<text class="ring-action-label" :style="{ color: colors.text }">{{ rejectText }}</text>
+					</view>
+					<view class="ring-action-item" @click="accept">
+						<view class="ring-action-circle" :style="{ backgroundColor: colors.accept }">
+							<agora-call-icon name="accept" :size="32" />
+						</view>
+						<text class="ring-action-label" :style="{ color: colors.text }">{{ acceptText }}</text>
+					</view>
+				</template>
+				<view v-else class="ring-action-item" @click="hangup">
+					<view class="ring-action-circle ring-action-circle-single" :style="{ backgroundColor: colors.danger }">
+						<agora-call-icon name="hangup" :size="34" />
+					</view>
+					<text class="ring-action-label" :style="{ color: colors.text }">取消</text>
+				</view>
+			</view>
+		</view>
+
+		<!-- 尺寸与坐标严格对齐 agora-call-one-to-one 的右上角 100×140 小窗，接通交棒零跳变。 -->
+		<view v-if="showWaitingRemotePreview" class="preview-remote" :style="previewRemoteStyle">
+			<image v-if="hasRemoteAvatar" class="preview-remote-image" :src="view.remoteAvatar"
+				mode="aspectFill" @error="remoteAvatarFailed = true" />
+			<view v-else class="preview-remote-badge" :style="{ backgroundColor: colors.accent }">
+				<text class="preview-remote-text" :style="{ color: colors.text }">{{ avatarInitial }}</text>
+			</view>
+		</view>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { ref, computed, watch, nextTick, onMounted, onUpdated, onBeforeUnmount } from 'vue'
+	import AgoraCallOneToOne from '../agora-call-one-to-one/agora-call-one-to-one.uvue'
+	import AgoraCallGroup from '../agora-call-group/agora-call-group.uvue'
+	import AgoraCallIcon from '../agora-call-icon/agora-call-icon.uvue'
+	import AgoraVideoView from '@/uni_modules/em-agora-rtc-uts-x/components/agora-video-view/agora-video-view.uvue'
+	import { RtcCallSession } from '@/uni_modules/em-agora-rtc-uts-x/rtc-call-session'
+	import incomingRingtone from '../../static/ringtones/incoming.mp3'
+	import outgoingRingtone from '../../static/ringtones/outgoing.mp3'
+
+	/** 预览使用独立 RtcCallSession（UTS 原生侧持有稳定 owner）；同 App ID 接听后由通话会话无缝接管引擎。 */
+	const RINGTONES: Record<string, string> = {
+		incoming: incomingRingtone,
+		outgoing: outgoingRingtone
+	}
+
+	const props = withDefaults(defineProps<{
+		view: Record<string, any>
+		theme?: Record<string, string>
+		groupColumns?: number
+		acceptText?: string
+		rejectText?: string
+	}>(), {
+		theme: () => ({}),
+		groupColumns: 3,
+		acceptText: '接听',
+		rejectText: '拒绝'
+	})
+
+	const emit = defineEmits([
+		'accept', 'refuse', 'hangup', 'audio-changed', 'video-changed',
+		'media-command-failed', 'rtc-report', 'error'
+	])
+
+	const call = ref<any>(null)
+	const previewVideo = ref<any>(null)
+	const joined = ref(false)
+	const accepting = ref(false)
+	const joinedUid = ref(0)
+	const previewActive = ref(false)
+	const previewReleasing = ref(false)
+	const remoteAvatarFailed = ref(false)
+	let mediaEpoch = 0
+	let stageDisposed = false
+	let mediaTarget: any = null
+	let previewStarting = false
+	let previewAppId = ''
+	let previewHandoffPending = false
+	let previewEngineReady = false
+	let previewSession: RtcCallSession | null = null
+	let previewStartPromise: Promise<void> | null = null
+	let previewStopPromise: Promise<void> | null = null
+	let previewBindTimer: ReturnType<typeof setTimeout> | null = null
+	let previewRebindTimer: ReturnType<typeof setTimeout> | null = null
+	let ringtoneKind = ''
+	let ringtoneContext: any = null
+	let ringtoneTimer: ReturnType<typeof setTimeout> | null = null
+
+	type MediaKind = 'audio' | 'video'
+	type MediaRequest = { id: number; muted: boolean }
+	type MediaQueue = { running: boolean; pending: MediaRequest | null; lastQueuedId: number }
+	let audioQueue: MediaQueue = { running: false, pending: null, lastQueuedId: -1 }
+	let videoQueue: MediaQueue = { running: false, pending: null, lastQueuedId: -1 }
+
+	const componentKey = computed(() => JSON.stringify([
+		props.view.callId,
+		props.view.appId,
+		props.view.channelName,
+		props.view.uid,
+		props.view.mediaType,
+		props.view.groupMode
+	]))
+	const mediaReady = computed(() => Boolean(props.view.appId && props.view.channelName && Number(props.view.uid) > 0))
+	const isIncoming = computed(() => props.view.callDirection === 'incoming')
+	const ringingVisible = computed(() => Boolean(props.view.visible && props.view.ringing))
+	/** 主叫拨出且尚未接听时才启动独立预览；被叫接听前不采集摄像头。 */
+	const previewWanted = computed(() => Boolean(
+		props.view.visible &&
+		props.view.ringing &&
+		!props.view.shouldJoin &&
+		!props.view.groupMode &&
+		!isIncoming.value &&
+		props.view.mediaType === 'video' &&
+		props.view.appId
+	))
+	const showRingingCover = computed(() => ringingVisible.value && (props.view.groupMode || isIncoming.value || !mediaReady.value))
+	const hasRemoteAvatar = computed(() => Boolean(props.view.remoteAvatar && !remoteAvatarFailed.value))
+	const showWaitingRemotePreview = computed(() => showRingingCover.value && previewWanted.value && previewActive.value)
+	const wantedRingtone = computed(() => {
+		if (!props.view.visible || !props.view.ringing) return ''
+		if (props.view.callDirection === 'incoming') return accepting.value ? '' : 'incoming'
+		return 'outgoing'
+	})
+	const waiting = computed(() => Boolean(accepting.value && isIncoming.value))
+	const avatarInitial = computed(() => {
+		const name = String(props.view.remoteName || '')
+		return name ? name.slice(0, 1) : '?'
+	})
+	const groupStageTitle = computed(() => {
+		if (props.view.groupMode && props.view.callDirection === 'outgoing' && props.view.groupWaiting) return '等待接听'
+		return props.view.mediaType === 'video' ? '多人音视频通话' : '多人语音通话'
+	})
+	const pendingGroupParticipants = computed(() => {
+		if (!props.view.groupMode) return []
+		const participants = Array.isArray(props.view.groupParticipants) ? props.view.groupParticipants : []
+		const joinedUserIds: Record<string, boolean> = {}
+		const profiles = props.view.groupRtcProfiles || {}
+		Object.keys(profiles).forEach((uid) => {
+			const profile = profiles[uid]
+			if (profile && profile.userId) joinedUserIds[profile.userId] = true
+		})
+		return participants.filter((participant: any) => participant &&
+			participant.state !== 'joinedRtc' &&
+			participant.state !== 'left' &&
+			!joinedUserIds[participant.userId])
+	})
+	const remoteLabel = computed(() => {
+		if (props.view.groupName) return props.view.groupName
+		if (props.view.remoteName) return props.view.remoteName
+		return props.view.groupMode ? '群聊通话' : '对方'
+	})
+	const callerHint = computed(() => {
+		if (!props.view.groupMode) return ''
+		const name = String(props.view.remoteName || '')
+		if (!name || name === props.view.groupName) return ''
+		return name
+	})
+	const hintText = computed(() => {
+		if (waiting.value) return '正在接通…'
+		const type = props.view.mediaType === 'video' ? '视频' : '语音'
+		if (isIncoming.value) return callerHint.value ? `${callerHint.value} 邀请你${type}通话` : `邀请你${type}通话`
+		return '正在等待对方接受邀请…'
+	})
+	const callingText = computed(() => {
+		const type = props.view.mediaType === 'video' ? '视频' : '语音'
+		if (isIncoming.value) return waiting.value ? '正在接通…' : `邀请你${type}通话`
+		return props.view.shouldJoin ? '正在接通…' : '正在等待对方接受邀请…'
+	})
+	const colors = computed(() => {
+		const theme = props.theme || {}
+		return {
+			text: theme.textColor || '#ffffff',
+			muted: theme.mutedTextColor || 'rgba(255, 255, 255, 0.72)',
+			accent: theme.accentColor || '#4d7cfe',
+			accept: theme.acceptColor || '#34c759',
+			danger: theme.dangerColor || '#ff3b30',
+			placeholder: theme.placeholderBackgroundColor || '#1b1e25',
+			background: theme.backgroundColor || '#0b0b0f'
+		}
+	})
+	const rootStyle = computed(() => ({ backgroundColor: colors.value.background }))
+	const coverStyle = computed(() => ({ backgroundColor: previewActive.value ? 'transparent' : colors.value.background }))
+	const safeTop = computed(() => {
+		try {
+			const info = (uni as any).getSystemInfoSync()
+			return Number(info && info.safeAreaInsets && info.safeAreaInsets.top) || 0
+		} catch (error) {
+			return 0
+		}
+	})
+	const previewRemoteStyle = computed(() => ({
+		top: (safeTop.value + 62) + 'px',
+		backgroundColor: colors.value.placeholder
+	}))
+	const coverMainStyle = computed(() => ({
+		paddingBottom: (actionsPadding.value + 200) + 'px'
+	}))
+	const previewBodyStyle = computed(() => ({
+		bottom: (actionsPadding.value + 146) + 'px'
+	}))
+	const coverActionsStyle = computed(() => ({
+		paddingBottom: (actionsPadding.value + 22) + 'px',
+		justifyContent: isIncoming.value ? 'space-around' : 'center'
+	}))
+	const ringingActionsRowStyle = computed(() => ({
+		justifyContent: isIncoming.value ? 'space-around' : 'center'
+	}))
+	const previewVideoStyle = computed(() => {
+		let width = 375
+		let height = 812
+		try {
+			const info = (uni as any).getSystemInfoSync()
+			if (info && info.windowWidth > 0) width = info.windowWidth
+			if (info && info.windowHeight > 0) height = info.windowHeight
+		} catch (error) {
+			// 取不到系统信息时退回默认尺寸。
+		}
+		return {
+			position: 'absolute',
+			left: '0px',
+			top: '0px',
+			width: width + 'px',
+			height: height + 'px',
+			zIndex: 0
+		}
+	})
+	const actionsPadding = computed(() => {
+		try {
+			const info = (uni as any).getSystemInfoSync()
+			return Number(info && info.safeAreaInsets && info.safeAreaInsets.bottom) || 0
+		} catch (error) {
+			return 0
+		}
+	})
+
+	async function startLocalPreview() {
+		if (stageDisposed || previewActive.value || previewStarting || previewHandoffPending) return
+		if (!previewWanted.value) return
+		const appId = String(props.view.appId || '')
+		if (!appId) return
+		previewStarting = true
+		try {
+			if (previewStopPromise) {
+				try {
+					await previewStopPromise
+				} catch (error) {
+					// 销毁失败不阻塞新预览。
+				}
+			}
+			if (stageDisposed || previewHandoffPending || !previewWanted.value) {
+				previewStarting = false
+				return
+			}
+			previewAppId = appId
+			const job = runLocalPreview(appId)
+			previewStartPromise = job
+			job.finally(() => {
+				if (previewStartPromise === job) previewStartPromise = null
+			})
+		} catch (error) {
+			previewStarting = false
+		}
+	}
+	function isPreviewCancelled() {
+		return stageDisposed || previewHandoffPending || !previewWanted.value
+	}
+	async function runLocalPreview(appId: string) {
+		const session = new RtcCallSession()
+		previewSession = session
+		try {
+			await session.initialize(appId, { audio: false, video: true })
+			previewEngineReady = true
+			if (isPreviewCancelled()) {
+				await releasePreviewEngine(session)
+				return
+			}
+			await session.enableLocalVideo(true)
+			if (isPreviewCancelled()) {
+				await releasePreviewEngine(session)
+				return
+			}
+			await session.startPreview()
+			if (isPreviewCancelled()) {
+				await releasePreviewEngine(session)
+				return
+			}
+			previewActive.value = true
+			nextTick(() => bindPreviewView())
+		} catch (error: any) {
+			await releasePreviewEngine(session)
+			previewAppId = ''
+			console.warn('[em-call-stage] 本地预览启动失败', error)
+			emitRtcReport('localPreviewFailed', { message: String((error && error.message) || error) })
+		} finally {
+			previewStarting = false
+		}
+	}
+	async function releasePreviewEngine(targetSession: RtcCallSession | null = previewSession) {
+		if (previewSession === targetSession) previewSession = null
+		const wasReady = previewEngineReady
+		previewEngineReady = false
+		if (!targetSession) return
+		try {
+			if (wasReady) await targetSession.stopPreview()
+		} catch (error) {
+			// 引擎未完成启动或已被通话会话接管时无需继续停止预览。
+		}
+		try {
+			await targetSession.dispose()
+		} catch (error) {
+			// RtcCallSession.dispose() 内部校验 owner，非持有者会自动跳过原生销毁。
+		}
+	}
+	async function stopLocalPreview() {
+		const wasActive = previewActive.value || previewStarting || Boolean(previewSession)
+		previewActive.value = false
+		previewStarting = false
+		cancelPreviewBind()
+		unbindPreviewView()
+		if (!wasActive || previewHandoffPending) return
+		const session = previewSession
+		const job = releasePreviewEngine(session).then(() => {
+			previewAppId = ''
+		})
+		previewStopPromise = job
+		job.finally(() => {
+			if (previewStopPromise === job) previewStopPromise = null
+		})
+		await job
+	}
+	async function handoffPreview(): Promise<RtcCallSession | null> {
+		if (previewStartPromise) {
+			try {
+				await previewStartPromise
+			} catch (error) {
+				// runLocalPreview 内部已降级。
+			}
+		}
+		const previousAppId = previewAppId
+		const nextAppId = String(props.view.appId || '')
+		const session = previewSession
+		previewSession = null
+		previewActive.value = false
+		previewStarting = false
+		cancelPreviewBind()
+		unbindPreviewView()
+		try {
+			if (previousAppId && nextAppId && previousAppId !== nextAppId) {
+				previewReleasing.value = true
+				await releasePreviewEngine(session)
+				return null
+			}
+			previewEngineReady = false
+			return session
+		} finally {
+			previewReleasing.value = false
+			previewHandoffPending = false
+			previewAppId = ''
+		}
+	}
+	function bindPreviewView(attempt = 0) {
+		if (!previewActive.value || stageDisposed) return
+		const target = previewVideo.value
+		if (!target || typeof target.bindVideo !== 'function') {
+			if (attempt < 8) previewBindTimer = setTimeout(() => bindPreviewView(attempt + 1), 80)
+			return
+		}
+		try {
+			// uvue 标准组件同步返回 number；uid=0 必须由父组件手动绑定。
+			const result = Number(target.bindVideo(0))
+			if (result < 0 && attempt < 12) {
+				previewBindTimer = setTimeout(() => bindPreviewView(attempt + 1), 120)
+			} else if (result === 0 && attempt === 0) {
+				previewRebindTimer = setTimeout(() => {
+					if (previewActive.value && !stageDisposed) bindPreviewView(1)
+				}, 500)
+			}
+		} catch (error) {
+			if (attempt < 8) previewBindTimer = setTimeout(() => bindPreviewView(attempt + 1), 120)
+		}
+	}
+	function unbindPreviewView() {
+		const target = previewVideo.value
+		if (!target || typeof target.unbindVideo !== 'function') return
+		try {
+			target.unbindVideo()
+		} catch (error) {
+			// 视图尚未挂载时无需解绑。
+		}
+	}
+	function cancelPreviewBind() {
+		if (previewBindTimer) {
+			clearTimeout(previewBindTimer)
+			previewBindTimer = null
+		}
+		if (previewRebindTimer) {
+			clearTimeout(previewRebindTimer)
+			previewRebindTimer = null
+		}
+	}
+	function handlePreviewBindError(data: any) {
+		// 蒸汽模式标准组件直接回传 UTSJSONObject，不经过 nvue 的 event.detail/Map 兼容层。
+		const code = Number(data && data.code)
+		if (!Number.isFinite(code)) return
+		const uid = Number(data && data.uid) || 0
+		const operation = data && data.operation === 'unbindVideo' ? 'unbindVideo' : 'bindVideo'
+		if (code === -1001) {
+			console.log('[em-call-stage] 预览绑定中间态，等待补绑', code)
+			return
+		}
+		console.warn('[em-call-stage] 本地预览视图绑定失败', { code, uid, operation })
+		emitRtcReport('localPreviewBindError', { code, uid, operation })
+	}
+
+	function resetMediaQueues() {
+		mediaEpoch += 1
+		audioQueue = { running: false, pending: null, lastQueuedId: -1 }
+		videoQueue = { running: false, pending: null, lastQueuedId: -1 }
+	}
+	function resetCallComponent() {
+		joined.value = false
+		joinedUid.value = 0
+		mediaTarget = null
+		resetMediaQueues()
+		stopRingtone()
+	}
+	function syncRingtone(kind: string) {
+		cancelRingtoneStart()
+		if (stageDisposed || !kind) {
+			stopRingtone()
+			return
+		}
+		if (ringtoneKind === kind && ringtoneContext) return
+		stopRingtone()
+		ringtoneTimer = setTimeout(() => {
+			ringtoneTimer = null
+			if (stageDisposed || wantedRingtone.value !== kind) return
+			startRingtone(kind)
+		}, 260)
+	}
+	function startRingtone(kind: string) {
+		if (typeof uni === 'undefined' || typeof (uni as any).createInnerAudioContext !== 'function') {
+			console.warn('[em-call-stage] 当前平台不支持 innerAudioContext，跳过铃音')
+			return
+		}
+		try {
+			const context = (uni as any).createInnerAudioContext()
+			context.loop = true
+			context.volume = 1
+			try {
+				context.obeyMuteSwitch = false
+			} catch (error) {
+				// 部分平台不支持该属性。
+			}
+			context.onError((error: any) => {
+				console.warn('[em-call-stage] 铃音播放失败', error)
+			})
+			// 默认铃声由静态 import 解析，不使用 uvue 不存在的 plus.io。
+			context.src = RINGTONES[kind]
+			context.play()
+			ringtoneContext = context
+			ringtoneKind = kind
+		} catch (error) {
+			console.warn('[em-call-stage] 创建铃音失败', error)
+			ringtoneContext = null
+			ringtoneKind = ''
+		}
+	}
+	function cancelRingtoneStart() {
+		if (!ringtoneTimer) return
+		clearTimeout(ringtoneTimer)
+		ringtoneTimer = null
+	}
+	function stopRingtone() {
+		cancelRingtoneStart()
+		const context = ringtoneContext
+		ringtoneContext = null
+		ringtoneKind = ''
+		if (!context) return
+		try {
+			context.stop()
+		} catch (error) {
+			// 未开始播放时 stop 会报错。
+		}
+		try {
+			context.destroy()
+		} catch (error) {
+			// 已销毁。
+		}
+	}
+	function disposeStage() {
+		if (stageDisposed) return
+		stageDisposed = true
+		cancelPreviewBind()
+		previewActive.value = false
+		unbindPreviewView()
+		releasePreviewEngine()
+		resetCallComponent()
+	}
+	function joinCall() {
+		if (previewHandoffPending || previewReleasing.value) return
+		const epoch = mediaEpoch
+		nextTick(() => {
+			if (stageDisposed || epoch !== mediaEpoch || !props.view.visible || !props.view.shouldJoin ||
+				joined.value || !mediaReady.value) return
+			const target = call.value
+			if (!target || typeof target.join !== 'function') return
+			mediaTarget = target
+			joined.value = true
+			Promise.resolve().then(() => {
+				if (stageDisposed || epoch !== mediaEpoch || target !== call.value) return
+				return target.join()
+			}).catch((error) => {
+				if (stageDisposed || epoch !== mediaEpoch || target !== call.value) return
+				joined.value = false
+				emit('error', error)
+			})
+		})
+	}
+	function emitRtcReport(type: string, payload: any) {
+		emit('rtc-report', { type, payload })
+	}
+	function queueFor(kind: MediaKind) {
+		return kind === 'audio' ? audioQueue : videoQueue
+	}
+	function applyMediaCommands() {
+		if (stageDisposed || !props.view.visible || !joinedUid.value) return
+		const target = call.value
+		if (!target) return
+		const kinds: MediaKind[] = ['audio', 'video']
+		for (const kind of kinds) {
+			const queue = queueFor(kind)
+			const id = Number(props.view[kind + 'CommandId']) || 0
+			const method = kind === 'audio' ? 'setAudioMuted' : 'setVideoMuted'
+			if (id <= 0 || id <= queue.lastQueuedId || typeof target[method] !== 'function') continue
+			queue.lastQueuedId = id
+			queue.pending = { id, muted: Boolean(props.view[kind + 'Muted']) }
+			drainMediaQueue(kind)
+		}
+	}
+	async function drainMediaQueue(kind: MediaKind) {
+		const queue = queueFor(kind)
+		if (queue.running || !queue.pending || stageDisposed) return
+		const request = queue.pending
+		queue.pending = null
+		queue.running = true
+		const epoch = mediaEpoch
+		const target = call.value
+		const current = () => !stageDisposed && epoch === mediaEpoch && target === call.value
+		try {
+			const method = kind === 'audio' ? 'setAudioMuted' : 'setVideoMuted'
+			await target[method](request.muted)
+			if (current()) emit(kind + '-changed', { muted: request.muted, commandId: request.id })
+		} catch (error: any) {
+			if (current()) {
+				emit('media-command-failed', {
+					kind,
+					commandId: request.id,
+					error: String((error && error.message) || error)
+				})
+			}
+		} finally {
+			queue.running = false
+		}
+		if (current() && queue.pending) drainMediaQueue(kind)
+	}
+	function handleJoined(data: any) {
+		if (stageDisposed || !props.view.visible) return
+		mediaTarget = call.value
+		joinedUid.value = Number(data && data.uid) || Number(props.view.uid) || 0
+		emitRtcReport('rtcJoined', { uid: joinedUid.value })
+		applyMediaCommands()
+	}
+	function handleLeft() {
+		const uid = joinedUid.value || Number(props.view.uid) || 0
+		resetCallComponent()
+		emitRtcReport('rtcLeft', { uid })
+	}
+	function handleUserJoined(data: any) {
+		emitRtcReport('userJoined', { uid: Number(data && data.uid) })
+	}
+	function handleUserOffline(data: any) {
+		emitRtcReport('userLeft', { uid: Number(data && data.uid) })
+	}
+	function handleRemoteAudioState(data: any) {
+		const state = Number(data && data.state)
+		if (state !== 0 && state !== 2 && state !== 4) return
+		emitRtcReport(state === 2 ? 'userAudioUnmuted' : 'userAudioMuted', { uid: Number(data && data.uid) })
+	}
+	function handleRemoteVideoState(data: any) {
+		const state = Number(data && data.state)
+		if (state !== 0 && state !== 2 && state !== 4) return
+		emitRtcReport(state === 2 ? 'userVideoUnmuted' : 'userVideoMuted', { uid: Number(data && data.uid) })
+	}
+	function accept() {
+		if (accepting.value) return
+		accepting.value = true
+		emit('accept')
+	}
+	function refuse() {
+		accepting.value = false
+		emit('refuse')
+	}
+	function hangup() {
+		emit('hangup')
+	}
+	function handleHangup() {
+		if (ringingVisible.value) {
+			if (isIncoming.value) refuse()
+			else hangup()
+			return
+		}
+		emit('hangup')
+	}
+	function handleError(error: any) {
+		emit('error', error)
+		const code = Number(error && error.code)
+		emitRtcReport('error', {
+			error: String((error && (error.userMessage || error.message)) || error || 'RTC 原生错误'),
+			errorCode: Number.isFinite(code) ? code : undefined
+		})
+	}
+	function handleAudioChanged(payload: any) {
+		if (stageDisposed || !props.view.visible || audioQueue.running) return
+		emit('audio-changed', payload)
+	}
+	function handleVideoChanged(payload: any) {
+		if (stageDisposed || !props.view.visible || videoQueue.running) return
+		emit('video-changed', payload)
+	}
+
+	watch(() => props.view.shouldJoin, (next) => {
+		if (!next) return
+		if (!previewActive.value && !previewStarting) {
+			joinCall()
+			return
+		}
+		previewHandoffPending = true
+		handoffPreview().then((handedSession) => {
+			if (props.view.visible && props.view.shouldJoin) {
+				joinCall()
+			} else if (handedSession) {
+				handedSession.dispose().catch(() => {})
+			}
+		})
+	})
+	watch(() => props.view.audioCommandId, () => applyMediaCommands())
+	watch(() => props.view.videoCommandId, () => applyMediaCommands())
+	watch(mediaReady, (next) => {
+		if (!next) {
+			resetCallComponent()
+			return
+		}
+		// 通话页即将绑定本地预览，先释放独立预览视图，避免两个视图抢 uid=0 Canvas。
+		if (previewActive.value && !props.view.shouldJoin) {
+			cancelPreviewBind()
+			unbindPreviewView()
+		}
+		if (!previewHandoffPending && props.view.visible && props.view.shouldJoin) joinCall()
+	})
+	watch(() => props.view.callId, () => {
+		if (!previewHandoffPending) stopLocalPreview()
+		resetCallComponent()
+		if (props.view.visible && props.view.shouldJoin) joinCall()
+	})
+	const resetMediaWatchers = [
+		() => props.view.channelName,
+		() => props.view.uid,
+		() => props.view.appId,
+		() => props.view.mediaType,
+		() => props.view.groupMode
+	]
+	resetMediaWatchers.forEach((source) => {
+		watch(source, () => {
+			resetCallComponent()
+			if (props.view.visible && props.view.shouldJoin) joinCall()
+		})
+	})
+	watch(() => props.view.visible, (next) => {
+		if (next) return
+		accepting.value = false
+		stopLocalPreview()
+		resetCallComponent()
+	})
+	watch(() => props.view.remoteAvatar, () => {
+		remoteAvatarFailed.value = false
+	})
+	watch(() => props.view.ringing, (next) => {
+		if (!next) accepting.value = false
+	})
+	watch(wantedRingtone, (next) => syncRingtone(next))
+	watch(previewWanted, (next) => {
+		if (next) startLocalPreview()
+		else if (!previewHandoffPending) stopLocalPreview()
+	})
+
+	onMounted(() => {
+		if (props.view.visible && props.view.shouldJoin) joinCall()
+		if (wantedRingtone.value) syncRingtone(wantedRingtone.value)
+		if (previewWanted.value) startLocalPreview()
+	})
+	onUpdated(() => {
+		if (stageDisposed || !props.view.visible || !mediaReady.value) return
+		const target = call.value
+		if (target && mediaTarget !== target) {
+			resetCallComponent()
+			mediaTarget = target
+			if (props.view.shouldJoin) joinCall()
+		}
+	})
+	onBeforeUnmount(() => disposeStage())
+</script>
+
+<style scoped>
+	.em-call-stage {
+		flex: 1;
+		width: 750rpx;
+		position: relative;
+	}
+
+	.incoming-cover {
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: 0;
+		bottom: 0;
+		z-index: 10;
+		align-items: center;
+		justify-content: center;
+		padding-left: 24px;
+		padding-right: 24px;
+	}
+
+	.cover-avatar {
+		width: 104px;
+		height: 104px;
+		border-radius: 52px;
+		align-items: center;
+		justify-content: center;
+		overflow: hidden;
+		margin-bottom: 20px;
+		border-width: 2px;
+		border-style: solid;
+		border-color: rgba(255, 255, 255, 0.14);
+	}
+
+	.cover-avatar-image {
+		width: 104px;
+		height: 104px;
+		border-radius: 50px;
+	}
+
+	.cover-avatar-text {
+		font-size: 38px;
+		line-height: 44px;
+		text-align: center;
+	}
+
+	.cover-name {
+		font-size: 22px;
+		line-height: 30px;
+		margin-bottom: 10px;
+		text-align: center;
+		max-width: 280px;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.cover-hint {
+		font-size: 15px;
+		line-height: 22px;
+		text-align: center;
+	}
+
+	.cover-main {
+		align-items: center;
+	}
+
+	.preview-body {
+		position: absolute;
+		left: 24px;
+		right: 24px;
+		align-items: center;
+	}
+
+	.preview-pill {
+		align-items: center;
+		padding: 10px 20px;
+		border-radius: 16px;
+		background-color: rgba(0, 0, 0, 0.38);
+	}
+
+	.preview-remote {
+		position: absolute;
+		right: 16px;
+		width: 100px;
+		height: 140px;
+		border-radius: 10px;
+		align-items: center;
+		justify-content: center;
+		overflow: hidden;
+		z-index: 11;
+	}
+
+	.preview-remote-image {
+		width: 100px;
+		height: 140px;
+	}
+
+	.preview-remote-badge {
+		width: 44px;
+		height: 44px;
+		border-radius: 22px;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.preview-remote-text {
+		font-size: 18px;
+		line-height: 44px;
+		text-align: center;
+	}
+
+	.preview-name {
+		font-size: 18px;
+		line-height: 24px;
+		text-align: center;
+		max-width: 260px;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.preview-hint {
+		margin-top: 4px;
+		font-size: 13px;
+		line-height: 18px;
+		text-align: center;
+	}
+
+	.cover-actions {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		flex-direction: row;
+		align-items: center;
+		padding-left: 36px;
+		padding-right: 36px;
+	}
+
+	.ringing-actions {
+		flex-direction: row;
+		align-items: center;
+		padding-left: 20px;
+		padding-right: 20px;
+		margin-top: 12px;
+	}
+
+	.ring-action-item {
+		align-items: center;
+		justify-content: center;
+	}
+
+	.ring-action-circle {
+		width: 72px;
+		height: 72px;
+		border-radius: 36px;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.ring-action-circle-single {
+		width: 76px;
+		height: 76px;
+		border-radius: 38px;
+	}
+
+	.ring-action-label {
+		margin-top: 8px;
+		font-size: 12px;
+		line-height: 18px;
+		text-align: center;
+	}
+</style>

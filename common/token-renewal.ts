@@ -6,6 +6,9 @@
 // （对齐 vue3 demo 的 onTokenExpired → 跳登录，比其多一层无感重连兜底）。
 import { EmKit } from '@/uni_modules/easemob-uikit-uni/libs'
 import { clearLoginCredentials, getLoginCredentials, saveLoginCredentials } from './account-state'
+// #ifdef APP-ANDROID || APP-IOS
+import { detachCallKit, ensureCallKitAttached } from './callkit'
+// #endif
 
 let relogining = false
 
@@ -14,21 +17,34 @@ export function tokenWillExpireHandler(): Promise<string> {
 	return Promise.resolve('')
 }
 
+function cleanupAndGotoLogin(): void {
+	// #ifdef APP-ANDROID || APP-IOS
+	void detachCallKit().finally(() => gotoLogin())
+	return
+	// #endif
+	// #ifndef APP-ANDROID || APP-IOS
+	gotoLogin()
+	// #endif
+}
+
 export function tokenExpiredHandler(): void {
 	const cred = getLoginCredentials()
 	if (cred == null) {
-		gotoLogin()
+		cleanupAndGotoLogin()
 		return
 	}
 	if (relogining) return
 	relogining = true
 	EmKit.login({ userId: cred.userId, token: cred.token })
-		.then(() => {
+		.then(async () => {
 			saveLoginCredentials(cred.userId, cred.token)
+			// #ifdef APP-ANDROID || APP-IOS
+			await ensureCallKitAttached()
+			// #endif
 		})
 		.catch(() => {
 			clearLoginCredentials()
-			gotoLogin()
+			cleanupAndGotoLogin()
 		})
 		.finally(() => {
 			relogining = false

@@ -86,8 +86,8 @@
 			"privacyDescription": {
 				"NSPhotoLibraryUsageDescription": "App需要您的相册权限，用于选择图片或视频并发送",
 				"NSPhotoLibraryAddUsageDescription": "App需要您的相册写入权限，用于保存图片或视频",
-				"NSCameraUsageDescription": "App需要您的相机权限，用于拍摄图片或视频并发送",
-				"NSMicrophoneUsageDescription": "App需要您的麦克风权限，用于录制语音消息"
+				"NSCameraUsageDescription": "App需要您的相机权限，用于拍摄图片或视频及视频通话",
+				"NSMicrophoneUsageDescription": "App需要您的麦克风权限，用于录制语音消息及音视频通话"
 			}
 		}
 	},

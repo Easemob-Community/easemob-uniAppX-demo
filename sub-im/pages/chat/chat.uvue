@@ -33,6 +33,27 @@
 				/>
 			</template>
 
+			<template #custom-message="{ message }">
+				<demo-call-message
+					:message="message"
+					:clickable="canRedialCall"
+					@redial="onRedialCall"
+				/>
+			</template>
+
+			<!-- #ifdef APP-ANDROID || APP-IOS -->
+			<template #input-bar="scope">
+				<demo-chat-inputbar
+					:scope="scope"
+					:show-call-actions="true"
+					:page-active="pageActive"
+					@select-sticker="onSendSticker"
+					@open-call-menu="showCallMenu = true"
+				/>
+			</template>
+			<!-- #endif -->
+
+			<!-- #ifndef APP-ANDROID || APP-IOS -->
 			<template #emoji-panel="scope">
 				<demo-emoji-panel
 					:emojis="scope.emojis"
@@ -44,23 +65,44 @@
 					@select-sticker="onSendSticker"
 				/>
 			</template>
+			<!-- #endif -->
 		</em-chat-page>
 
 		<demo-forward-sheet v-model:show="showForwardSheet" :message="forwardItem" />
+
+		<!-- #ifdef APP-ANDROID || APP-IOS -->
+		<EmActionSheet v-model:visible="showCallMenu" :actions="callActions" @select="onSelectCall" />
+		<demo-group-call-sheet
+			v-if="isGroupChat"
+			v-model:show="showGroupCallSheet"
+			:group-id="conversationId"
+			:media="groupCallMedia"
+			:submitting="startingGroupCall"
+			@confirm="onConfirmGroupCall"
+		/>
+		<!-- #endif -->
 	</view>
 </template>
 
 <script setup lang="ts">
 	import { computed, ref } from 'vue'
-	import { onLoad, onUnload } from '@dcloudio/uni-app'
+	import { onHide, onLoad, onShow, onUnload } from '@dcloudio/uni-app'
 	import {
 		CONVERSATION_TYPE,
 		EmKit,
 		MESSAGE_TYPE,
+		stopAudio,
 		useLocale,
 		useThemeChrome
 	} from '@/uni_modules/easemob-uikit-uni/libs'
 	import type { ConversationTypeValue, EmMessageItem, EmMessageMenuExtra, EmQuickReply } from '@/uni_modules/easemob-uikit-uni/libs'
+	// #ifdef APP-ANDROID || APP-IOS
+	import EmActionSheet from '@/uni_modules/easemob-uikit-uni/components/em-action-sheet/em-action-sheet.vue'
+	import type { EmActionSheetAction } from '@/uni_modules/easemob-uikit-uni/libs'
+	import { createLogger } from '@/uni_modules/easemob-uikit-uni/libs'
+	import { inviteGroupCall, inviteSingleCall, isCallBusy } from '@/common/callkit'
+	import type { CallMediaKind } from '@/common/callkit'
+	// #endif
 	import { demoFeatures } from '@/common/settings-state'
 	import { demoBubbleColorStyle } from '@/common/theme-style'
 	import { demoQuickReplies, uikitFeatures } from '@/common/uikit-feature-state'
@@ -68,14 +110,33 @@
 	import { canForwardMessage } from '@/common/message-forward'
 	import { sendDemoSticker } from '@/common/demo-stickers'
 	import type { DemoStickerItem } from '@/common/demo-stickers'
+	import type { CallRecordMedia } from '@/common/call-record'
 
 	const { themeClass } = useThemeChrome({ tabBarPages: [] })
 	const { t } = useLocale()
 
 	const conversationId = ref('')
 	const chatType = ref<ConversationTypeValue>(CONVERSATION_TYPE.SINGLE_CHAT)
+	const pageActive = ref(true)
 	const quickReplies = computed<EmQuickReply[]>(() => uikitFeatures.value.chatQuickReplies ? demoQuickReplies : [])
 	let cancelAiStream: (() => void) | null = null
+	// #ifdef APP-ANDROID || APP-IOS
+	const chatLogger = createLogger('demo-chat')
+	const isGroupChat = computed(() => chatType.value === CONVERSATION_TYPE.GROUP_CHAT)
+	const canRedialCall = computed(() => !isGroupChat.value)
+	const showCallMenu = ref(false)
+	const callActions = computed<EmActionSheetAction[]>(() => [
+		{ key: 'video', text: t('demo.chat.call.video'), icon: 'video' },
+		{ key: 'audio', text: t('demo.chat.call.audio'), icon: 'phone' }
+	])
+	const showGroupCallSheet = ref(false)
+	const groupCallMedia = ref<CallMediaKind>('audio')
+	const startingGroupCall = ref(false)
+	let startingCall = false
+	// #endif
+	// #ifndef APP-ANDROID || APP-IOS
+	const canRedialCall = false
+	// #endif
 
 	// 防诈骗条关闭态：会话级（重进会话恢复展示）
 	const antiFraudClosed = ref(false)
@@ -116,6 +177,82 @@
 		}
 	}
 
+	// #ifdef APP-ANDROID || APP-IOS
+	function onSelectCall(action: EmActionSheetAction): void {
+		if (!showCallMenu.value) return
+		showCallMenu.value = false
+		if (action.key === 'video' || action.key === 'audio') void onStartCall(action.key)
+	}
+
+	async function onStartCall(kind: CallMediaKind): Promise<void> {
+		if (startingCall || startingGroupCall.value || conversationId.value === '') return
+		if (EmKit.state.networkOnline === false) {
+			uni.showToast({ title: t('demo.chat.call.offline'), icon: 'none' })
+			return
+		}
+		if (isCallBusy()) {
+			uni.showToast({ title: t('demo.chat.call.busy'), icon: 'none' })
+			return
+		}
+		if (isGroupChat.value) {
+			groupCallMedia.value = kind
+			showGroupCallSheet.value = true
+			return
+		}
+		startingCall = true
+		try {
+			stopAudio()
+			await inviteSingleCall(conversationId.value, kind)
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error)
+			if (message === 'CALL_BUSY' || isCallBusy()) {
+				uni.showToast({ title: t('demo.chat.call.busy'), icon: 'none' })
+			} else {
+				chatLogger.error('inviteSingleCall failed:', error)
+				uni.showToast({ title: t('demo.chat.call.failed'), icon: 'none' })
+			}
+		} finally {
+			startingCall = false
+		}
+	}
+
+	function onRedialCall(kind: CallRecordMedia): void {
+		if (isGroupChat.value) return
+		void onStartCall(kind)
+	}
+
+	async function onConfirmGroupCall(selectedUserIds: string[]): Promise<void> {
+		if (startingGroupCall.value || conversationId.value === '' || selectedUserIds.length === 0) return
+		if (EmKit.state.networkOnline === false) {
+			uni.showToast({ title: t('demo.chat.call.offline'), icon: 'none' })
+			return
+		}
+		if (isCallBusy()) {
+			uni.showToast({ title: t('demo.chat.call.busy'), icon: 'none' })
+			return
+		}
+		startingGroupCall.value = true
+		try {
+			stopAudio()
+			await inviteGroupCall(conversationId.value, selectedUserIds, groupCallMedia.value)
+			showGroupCallSheet.value = false
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error)
+			if (message === 'CALL_BUSY' || isCallBusy()) {
+				uni.showToast({ title: t('demo.chat.call.busy'), icon: 'none' })
+			} else {
+				chatLogger.error('inviteGroupCall failed:', error)
+				uni.showToast({ title: t('demo.chat.call.failed'), icon: 'none' })
+			}
+		} finally {
+			startingGroupCall.value = false
+		}
+	}
+	// #endif
+	// #ifndef APP-ANDROID || APP-IOS
+	function onRedialCall(_kind: CallRecordMedia): void {}
+	// #endif
+
 	onLoad((query) => {
 		if (EmKit.state.userId === '') {
 			uni.reLaunch({ url: '/pages/login/login' })
@@ -129,7 +266,20 @@
 		cancelAiStream = consumeAiStreamDemo(conversationId.value, chatType.value)
 	})
 
+	onShow(() => {
+		pageActive.value = true
+	})
+
+	onHide(() => {
+		pageActive.value = false
+		// #ifdef APP-ANDROID || APP-IOS
+		showCallMenu.value = false
+		// #endif
+		stopAudio()
+	})
+
 	onUnload(() => {
+		stopAudio()
 		if (cancelAiStream != null) cancelAiStream()
 		cancelAiStream = null
 	})

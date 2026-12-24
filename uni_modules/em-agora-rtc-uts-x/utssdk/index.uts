@@ -1,0 +1,55 @@
+// 显式导出全部原生 API，确保 uni-app 与 uni-app x 都能生成 UTS 函数代理；export * 不会生成函数代理。
+// #ifdef APP-ANDROID
+export {
+  setEventListener,
+  requestPermissions,
+  createRtcEngine,
+  destroyRtcEngine,
+  joinChannel,
+  leaveChannel,
+  enableVideo,
+  startPreview,
+  stopPreview,
+  enableLocalAudio,
+  enableLocalVideo,
+  muteLocalAudioStream,
+  muteLocalVideoStream,
+  switchCamera,
+  setEnableSpeakerphone
+} from './app-android/index.uts'
+// #endif
+
+// #ifdef APP-IOS
+export {
+  setEventListener,
+  requestPermissions,
+  createRtcEngine,
+  destroyRtcEngine,
+  joinChannel,
+  leaveChannel,
+  enableVideo,
+  startPreview,
+  stopPreview,
+  enableLocalAudio,
+  enableLocalVideo,
+  muteLocalAudioStream,
+  muteLocalVideoStream,
+  switchCamera,
+  setEnableSpeakerphone
+} from './app-ios/index.uts'
+// #endif
+
+// uni-app x 标准模式组件的原生视图类只在 uni-app x 中存在。
+// #ifdef APP-ANDROID
+// #ifdef UNI-APP-X
+export { AgoraVideoView } from './app-android/index.uts'
+// #endif
+// #endif
+
+// #ifdef APP-IOS
+// #ifdef UNI-APP-X
+export { AgoraVideoView } from './app-ios/index.uts'
+// #endif
+// #endif
+
+export * from './interface.uts'

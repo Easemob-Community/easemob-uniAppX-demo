@@ -1,5 +1,6 @@
 import { MESSAGE_TYPE } from '../constants'
 import type { EmMessageItem } from '../types'
+import { customMessagePreviewOf } from './call'
 
 type TranslateFn = (key: string, params?: Record<string, string | number>) => string
 
@@ -32,7 +33,7 @@ export function multiBodyPreviewOf(segments: readonly EmMessageItem[], t: Transl
   } else if (first.type === MESSAGE_TYPE.LOCATION) {
     text = t('message.location')
   } else if (first.type === MESSAGE_TYPE.CUSTOM) {
-    text = t('message.custom')
+    text = customMessagePreviewOf(first.customEvent, first.customParams, first.ext, t)
   }
   return text === '' ? fallback : `${text} ...`
 }

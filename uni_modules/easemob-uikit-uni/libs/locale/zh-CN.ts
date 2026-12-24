@@ -279,6 +279,8 @@ export default {
   'message.file': '[文件]',
   'message.cmd': '[指令]',
   'message.custom': '[自定义消息]',
+  'message.call.audio': '[语音通话]',
+  'message.call.video': '[视频通话]',
   'message.multiBody': '[复合消息]',
   'message.location': '[位置]',
   'message.unsupported': '[暂不支持的消息]',

@@ -1,0 +1,309 @@
+<template>
+	<view class="page">
+		<!-- #ifdef APP-ANDROID || APP-IOS -->
+		<view v-if="view.visible" class="stage-wrap" :style="stageStyle">
+			<em-call-stage
+				:view="view"
+				:theme="theme"
+				:accept-text="t('demo.call.accept')"
+				:reject-text="t('demo.call.reject')"
+				@accept="onAccept"
+				@refuse="onRefuse"
+				@hangup="onHangup"
+				@audio-changed="onAudioChanged"
+				@video-changed="onVideoChanged"
+				@media-command-failed="onMediaCommandFailed"
+				@rtc-report="onRtcReport"
+				@error="onError"
+			/>
+		</view>
+
+		<view v-else class="fallback">
+			<text class="fallback-title">{{ failure !== '' ? t('demo.call.openFailed') : t('demo.call.preparing') }}</text>
+			<text v-if="failure !== ''" class="fallback-tip">{{ failure }}</text>
+			<view v-if="failure !== ''" class="fallback-btn" @click="goBack">
+				<text class="fallback-btn-text">{{ t('demo.call.back') }}</text>
+			</view>
+		</view>
+		<!-- #endif -->
+
+		<!-- #ifndef APP-ANDROID || APP-IOS -->
+		<view class="fallback">
+			<text class="fallback-title">{{ t('demo.call.unsupportedPlatform') }}</text>
+			<view class="fallback-btn" @click="goBack">
+				<text class="fallback-btn-text">{{ t('demo.call.back') }}</text>
+			</view>
+		</view>
+		<!-- #endif -->
+	</view>
+</template>
+
+<script setup>
+	import { computed, ref, watch } from 'vue'
+	import { onBackPress, onLoad, onUnload } from '@dcloudio/uni-app'
+	import { useLocale } from '@/uni_modules/easemob-uikit-uni/libs'
+	// #ifdef APP-ANDROID || APP-IOS
+	import EmCallStage from '@/uni_modules/em-callkit-app-x/components/em-call-stage/em-call-stage.uvue'
+	// #endif
+
+	const { t } = useLocale()
+
+	const VIEW_EVENT = 'em-callkit:view'
+	const ACTION_EVENT = 'em-callkit:action'
+
+	function emptyView(): Record<string, any> {
+		return {
+			visible: false,
+			callId: '',
+			appId: '',
+			channelName: '',
+			token: '',
+			uid: 0,
+			mediaType: 'audio',
+			callDirection: 'outgoing',
+			ringing: false,
+			shouldJoin: false,
+			groupMode: false,
+			groupId: '',
+			groupName: '',
+			remoteName: '',
+			remoteAvatar: '',
+			groupParticipants: [],
+			groupRtcProfiles: {},
+			groupWaiting: false,
+			initialAudioMuted: false,
+			initialVideoMuted: false,
+			audioMuted: false,
+			videoMuted: false,
+			audioCommandId: 0,
+			videoCommandId: 0
+		}
+	}
+
+	const view = ref<Record<string, any>>(emptyView())
+	const failure = ref('')
+	const safeTop = ref(0)
+	const pageCallId = ref('')
+	const closing = ref(false)
+	const ending = ref(false)
+	const closedReported = ref(false)
+	let readyTimer: ReturnType<typeof setTimeout> | null = null
+
+	const theme = {
+		backgroundColor: '#0b0b0f',
+		textColor: '#ffffff',
+		mutedTextColor: 'rgba(255, 255, 255, 0.72)',
+		accentColor: '#4d7cfe',
+		dangerColor: '#ff3b30',
+		placeholderBackgroundColor: '#1b1e25'
+	}
+	const stageStyle = computed(() => {
+		// #ifdef APP-IOS
+		// 群视频标题栏已在 CallKit 内部预留顶部安全区。
+		if (view.value.groupMode && view.value.mediaType === 'video') {
+			return { paddingTop: '0px' }
+		}
+		// #endif
+		return { paddingTop: safeTop.value + 'px' }
+	})
+
+	function handleView(next: any): void {
+		if (closing.value || !next || typeof next !== 'object') return
+		if (pageCallId.value) {
+			if (next.callId && next.callId !== pageCallId.value) return
+			if (next.visible && next.callId !== pageCallId.value) return
+		} else if (next.visible) {
+			if (typeof next.callId !== 'string' || !next.callId) return
+			pageCallId.value = next.callId
+		}
+		view.value = next
+		if (next.visible) {
+			failure.value = ''
+			clearReadyTimer()
+		} else if (pageCallId.value) {
+			finish()
+		}
+	}
+
+	function sendAction(type: string, payload: Record<string, any> = {}): void {
+		if (type === 'ready') {
+			if (!closing.value) (uni as any).$emit(ACTION_EVENT, { type })
+			return
+		}
+		if (!pageCallId.value || (payload.callId && payload.callId !== pageCallId.value)) return
+		if (type !== 'closed' && (closing.value || ending.value)) return
+		if (type === 'refuse' || type === 'hangup' || type === 'back') ending.value = true
+		;(uni as any).$emit(ACTION_EVENT, { ...payload, type, callId: pageCallId.value })
+	}
+
+	function endCall(type: string, payload: Record<string, any> = {}): void {
+		if (closing.value || ending.value || !pageCallId.value ||
+			(payload.callId && payload.callId !== pageCallId.value)) return
+		sendAction(type, payload)
+	}
+
+	function reportClosed(): void {
+		if (closedReported.value) return
+		closedReported.value = true
+		sendAction('closed')
+	}
+
+	function clearReadyTimer(): void {
+		if (!readyTimer) return
+		clearTimeout(readyTimer)
+		readyTimer = null
+	}
+
+	function onAccept(payload: any): void {
+		sendAction('accept', payload || {})
+	}
+
+	function onRefuse(payload: any): void {
+		endCall('refuse', payload || {})
+	}
+
+	function onHangup(payload: any): void {
+		endCall('hangup', payload || {})
+	}
+
+	function onAudioChanged(payload: any): void {
+		const commandId = Number(payload && payload.commandId) || 0
+		sendAction('audio-muted', {
+			muted: Boolean(payload && payload.muted),
+			...(commandId > 0 ? { commandId } : {})
+		})
+	}
+
+	function onVideoChanged(payload: any): void {
+		const commandId = Number(payload && payload.commandId) || 0
+		sendAction('video-muted', {
+			muted: Boolean(payload && payload.muted),
+			...(commandId > 0 ? { commandId } : {})
+		})
+	}
+
+	function onMediaCommandFailed(payload: any): void {
+		if (!payload || (payload.kind !== 'audio' && payload.kind !== 'video')) return
+		sendAction('media-command-failed', {
+			kind: payload.kind,
+			commandId: Number(payload.commandId) || 0,
+			error: String(payload.error || '原生媒体命令失败')
+		})
+	}
+
+	function onRtcReport(report: any): void {
+		if (report && typeof report.type === 'string') sendAction('rtc-event', { report })
+	}
+
+	function onError(error: any): void {
+		console.error('[CallPage] 通话页错误', error)
+	}
+
+	function finish(): void {
+		if (closing.value) return
+		closing.value = true
+		clearReadyTimer()
+		reportClosed()
+		uni.navigateBack()
+	}
+
+	function goBack(): void {
+		finish()
+	}
+
+	watch(() => view.value.visible, (next) => {
+		if (!next) finish()
+	})
+
+	onLoad(() => {
+		// #ifdef APP-ANDROID || APP-IOS
+		try {
+			const info = uni.getWindowInfo()
+			safeTop.value = info.safeAreaInsets?.top ?? info.statusBarHeight ?? 0
+		} catch (error) {
+			safeTop.value = 0
+		}
+		;(uni as any).$on(VIEW_EVENT, handleView)
+		sendAction('ready')
+		readyTimer = setTimeout(() => {
+			if (!view.value.visible && !failure.value) {
+				failure.value = t('demo.call.noHostData')
+			}
+		}, 3000)
+		// #endif
+	})
+
+	onBackPress(() => {
+		if (!view.value.visible) return false
+		endCall('back')
+		return true
+	})
+
+	onUnload(() => {
+		// #ifdef APP-ANDROID || APP-IOS
+		clearReadyTimer()
+		;(uni as any).$off(VIEW_EVENT, handleView)
+		closing.value = true
+		reportClosed()
+		// #endif
+	})
+</script>
+
+<style>
+	.page {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		height: 100%;
+		background-color: #0b0b0f;
+	}
+
+	.stage-wrap {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+	}
+
+	.fallback {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		padding-left: 32px;
+		padding-right: 32px;
+	}
+
+	.fallback-title {
+		font-size: 17px;
+		color: #ffffff;
+		text-align: center;
+	}
+
+	.fallback-tip {
+		margin-top: 10px;
+		font-size: 13px;
+		color: rgba(255, 255, 255, 0.6);
+		line-height: 20px;
+		text-align: center;
+	}
+
+	.fallback-btn {
+		display: flex;
+		margin-top: 26px;
+		height: 46px;
+		padding-left: 36px;
+		padding-right: 36px;
+		border-radius: 23px;
+		background-color: #4d7cfe;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.fallback-btn-text {
+		font-size: 15px;
+		color: #ffffff;
+		line-height: 20px;
+		text-align: center;
+	}
+</style>

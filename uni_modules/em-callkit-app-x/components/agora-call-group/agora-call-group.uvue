@@ -1,0 +1,1232 @@
+<template>
+	<view class="group-call" :style="rootStyle">
+		<!-- 顶部栏：右侧为人数角标；收起、邀请等业务动作请用 header 插槽接入 -->
+		<view v-if="showHeader" class="top-bar" :style="headerContainerStyle">
+			<slot name="header" :title="title || defaultTitle" :state="callState">
+				<text v-if="title" class="top-title" :style="mutedTextStyle">{{ title }}</text>
+				<view v-if="joined" class="member-badge">
+					<text class="member-badge-text">{{ memberCount }}</text>
+				</view>
+			</slot>
+		</view>
+
+		<!-- 状态提示只在入房、等待、重连和错误时出现 -->
+		<view v-if="showStatus" class="group-status">
+			<slot v-if="isPermissionError" name="permission-denied" :error="lastError" :state="callState">
+				<text class="group-error" :style="errorTextStyle">{{ statusText }}</text>
+			</slot>
+			<slot v-else-if="lastError" name="error" :error="lastError" :state="callState">
+				<text class="group-error" :style="errorTextStyle">{{ statusText }}</text>
+			</slot>
+			<slot v-else-if="joining" name="loading" :state="callState">
+				<text class="group-status-text" :style="statusTextStyle">{{ statusText }}</text>
+			</slot>
+			<slot v-else-if="joined && remoteUids.length === 0" name="empty" :state="callState">
+				<text class="group-status-text" :style="statusTextStyle">等待其他成员加入</text>
+			</slot>
+			<slot v-else name="status" :state="callState" :status-text="statusText">
+				<text class="group-status-text" :style="statusTextStyle">{{ statusText }}</text>
+			</slot>
+			<text v-if="hiddenRemoteCount > 0" class="group-hidden" :style="mutedTextStyle">另有
+				{{ hiddenRemoteCount }} 人未显示</text>
+			<view v-if="canJoin && (!autoJoin || lastError)" class="group-join" :style="accentStyle" @click="startJoin">
+				<text class="group-control-text" :style="textStyle">{{ lastError ? '重试' : '加入通话' }}</text></view>
+		</view>
+
+		<scroll-view ref="gridScroll" class="grid-scroll" scroll-y>
+			<view class="stage" :style="stageStyle">
+				<!-- 所有成员复用同一批原生视图：展开/收回只改布局，不重建视图、不重绑 UID，避免安卓黑屏 -->
+				<view class="remote-grid" :style="gridStyle">
+					<!-- 展开主窗口占位，让底部网格从主窗口下方开始 -->
+					<view v-if="expanded" class="featured-spacer" :style="featuredSpacerStyle"></view>
+
+					<view class="remote-card" :style="tileStyle(0, 0)" @click="handleGridTap(0)">
+						<agora-video-view v-if="isVideo && joined" :ref="(el) => setVideoRef('localGridVideo', el)" :uid="0"
+							render-mode="hidden" render-type="texture" :style="tileVideoStyle(0)"
+							@bind-error="reportVideoBindError" />
+						<!-- 原生视频会消费触摸事件，透明层保证点击能冒泡到卡片 -->
+						<view class="tap-layer" :style="tileVideoStyle(0)"></view>
+						<view v-if="!isVideo || !joined || videoMuted" class="card-placeholder"
+							:style="[tilePlaceholderBoxStyle(0), placeholderStyle]">
+							<slot name="local-placeholder" :uid="localUid" :muted="videoMuted">
+								<view class="card-avatar" :style="tileAvatarStyle(0)">
+									<text class="card-avatar-text" :style="tileAvatarTextStyle(0)">我</text>
+								</view>
+								<text v-if="isVideo && videoMuted && overlayMetrics.cameraHint" class="placeholder-label"
+									:style="[mutedTextStyle, overlayMetrics.hintStyle]">{{ overlayMetrics.cameraHint }}</text>
+							</slot>
+						</view>
+						<view v-if="audioMuted" class="card-mute" :style="overlayMetrics.muteStyle">
+							<agora-call-icon name="microphone-off" :size="overlayMetrics.compact ? 10 : 14" />
+						</view>
+						<text class="card-label" :style="tileLabelStyle(0)">我</text>
+						<slot name="local-overlay" :uid="localUid" :audio-muted="audioMuted" :video-muted="videoMuted" />
+					</view>
+
+					<view v-for="(remoteUid, remoteIndex) in displayRemoteUids" :key="remoteUid" class="remote-card"
+						:style="tileStyle(remoteUid, remoteFlowIndex(remoteIndex))" @click="handleGridTap(remoteUid)">
+						<agora-video-view v-if="isVideo" :ref="(el) => setVideoRef('remoteVideo' + remoteUid, el)" :uid="remoteUid"
+							render-mode="hidden" render-type="texture" :style="tileVideoStyle(remoteUid)"
+							@bind-error="reportVideoBindError" />
+						<view class="tap-layer" :style="tileVideoStyle(remoteUid)"></view>
+						<view v-if="!isVideo || remoteVideoOffUids.indexOf(remoteUid) !== -1" class="card-placeholder"
+							:style="[tilePlaceholderBoxStyle(remoteUid), placeholderStyle]">
+							<slot name="remote-placeholder" :uid="remoteUid" :video-off="true">
+								<!-- [callkit-patch] 远端头像/首字母：由 remoteProfiles 提供，缺失时回退首字母 -->
+								<view class="card-avatar" :style="tileAvatarStyle(remoteUid)">
+									<image v-if="remoteAvatarURL(remoteUid)" class="card-avatar-image"
+										:style="tileAvatarImageStyle(remoteUid)"
+										:src="remoteAvatarURL(remoteUid)" mode="aspectFill"
+										@error="markRemoteAvatarFailed(remoteUid)" />
+									<text v-else class="card-avatar-text" :style="tileAvatarTextStyle(remoteUid)">{{ remoteInitial(remoteUid) }}</text>
+								</view>
+								<text v-if="isVideo && overlayMetrics.cameraHint" class="placeholder-label"
+									:style="[mutedTextStyle, overlayMetrics.hintStyle]">{{ overlayMetrics.cameraHint }}</text>
+							</slot>
+						</view>
+						<view v-if="isRemoteAudioMuted(remoteUid)" class="card-mute" :style="overlayMetrics.muteStyle">
+							<agora-call-icon name="microphone-off" :size="overlayMetrics.compact ? 10 : 14" />
+						</view>
+						<!-- [callkit-patch] 网格标签用昵称，缺失时回退裸 UID -->
+						<text class="card-label" :style="tileLabelStyle(remoteUid)">{{ remoteDisplayName(remoteUid) }}</text>
+						<slot name="remote-overlay" :uid="remoteUid" :audio-muted="isRemoteAudioMuted(remoteUid)"
+							:video-off="remoteVideoOffUids.indexOf(remoteUid) !== -1" />
+					</view>
+
+					<!-- [callkit-patch] 已邀请但尚未进入 RTC 的成员：只占位，不创建视频视图 -->
+					<view v-for="(participant, pendingIndex) in pendingParticipants" :key="'pending-' + participant.userId"
+						class="remote-card pending-card" :style="flowCardStyle(pendingFlowIndex(pendingIndex))">
+						<view class="card-placeholder pending-placeholder" :style="[flowPlaceholderBoxStyle, placeholderStyle]">
+							<view class="pending-avatar" :style="flowAvatarStyle">
+								<image v-if="pendingAvatarURL(participant)" class="pending-avatar-image"
+									:style="flowAvatarImageStyle"
+									:src="pendingAvatarURL(participant)" mode="aspectFill"
+									@error="markPendingAvatarFailed(participant.userId)" />
+								<text v-else class="pending-avatar-text" :style="flowAvatarTextStyle">{{ pendingInitial(participant) }}</text>
+							</view>
+							<text v-if="!gridLayout || cardHeight >= 36" class="placeholder-label" :style="[mutedTextStyle, overlayMetrics.hintStyle]">{{ pendingHint(participant) }}</text>
+						</view>
+						<text class="card-label" :style="flowLabelStyle">{{ participant.nickname || participant.userId }}</text>
+					</view>
+				</view>
+			</view>
+		</scroll-view>
+
+		<!-- 控制栏：与一对一视频保持同一套图标 + 名称 + 状态网格 -->
+		<view ref="groupControls" class="group-controls" :style="controlsStyle">
+			<slot v-if="showControls" name="controls" :audio-muted="audioMuted" :video-muted="videoMuted"
+				:speaker-enabled="speakerphoneEnabled" :joined="joined">
+				<!-- 视频：第一行 麦克风 / 摄像头 / 扬声器；语音只在操作行展示麦克风与扬声器 -->
+				<view v-if="isVideo" class="control-row">
+					<view class="control-item" :style="controlItemStyle">
+						<view class="control-button" :style="audioMuted ? controlOffStyle : controlStyle" @click="toggleAudio">
+							<slot name="audio-icon" :muted="audioMuted"><agora-call-icon
+									:name="audioMuted ? 'microphone-off' : 'microphone'" :size="26" /></slot>
+						</view>
+						<text class="control-label" :style="textStyle">麦克风</text>
+						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? '已关闭' : '已开启' }}</text>
+					</view>
+					<view class="control-item" :style="controlItemStyle">
+						<view class="control-button" :style="videoMuted ? controlOffStyle : controlStyle" @click="toggleVideo">
+							<slot name="video-icon" :muted="videoMuted"><agora-call-icon
+									:name="videoMuted ? 'video-off' : 'video'" :size="26" /></slot>
+						</view>
+						<text class="control-label" :style="textStyle">摄像头</text>
+						<text class="control-state" :style="mutedTextStyle">{{ videoMuted ? '已关闭' : '已开启' }}</text>
+					</view>
+					<view class="control-item" :style="controlItemStyle">
+						<view class="control-button" :style="speakerphoneEnabled ? controlStyle : controlOffStyle" @click="toggleSpeaker">
+							<slot name="speaker-icon" :enabled="speakerphoneEnabled"><agora-call-icon
+									:name="speakerphoneEnabled ? 'speaker' : 'earpiece'" :size="26" /></slot>
+						</view>
+						<text class="control-label" :style="textStyle">扬声器</text>
+						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? '已开启' : '已关闭' }}</text>
+					</view>
+				</view>
+				<!-- 操作行：挂断居中；视频右侧为翻转摄像头，语音左右为麦克风/扬声器 -->
+				<view class="action-row">
+					<view v-if="isVideo" class="control-item" :style="controlItemStyle"></view>
+					<view v-else class="control-item" :style="controlItemStyle">
+						<view class="control-button" :style="audioMuted ? controlOffStyle : controlStyle" @click="toggleAudio">
+							<slot name="audio-icon" :muted="audioMuted"><agora-call-icon
+									:name="audioMuted ? 'microphone-off' : 'microphone'" :size="26" /></slot>
+						</view>
+						<text class="control-label" :style="textStyle">麦克风</text>
+						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? '已关闭' : '已开启' }}</text>
+					</view>
+
+					<view class="control-item" :style="controlItemStyle">
+						<view class="hangup-button" :style="dangerStyle" @click="endCall">
+							<slot name="hangup-icon"><agora-call-icon name="hangup" :size="34" /></slot>
+						</view>
+						<text class="hangup-label" :style="textStyle">挂断</text>
+					</view>
+
+					<view v-if="isVideo" class="control-item" :style="controlItemStyle">
+						<view class="control-button" :style="controlStyle" @click="flipCamera">
+							<slot name="camera-icon"><agora-call-icon name="camera-switch" :size="26" /></slot>
+						</view>
+						<text class="control-label" :style="textStyle">翻转摄像头</text>
+					</view>
+					<view v-else class="control-item" :style="controlItemStyle">
+						<view class="control-button" :style="speakerphoneEnabled ? controlStyle : controlOffStyle" @click="toggleSpeaker">
+							<slot name="speaker-icon" :enabled="speakerphoneEnabled"><agora-call-icon
+									:name="speakerphoneEnabled ? 'speaker' : 'earpiece'" :size="26" /></slot>
+						</view>
+						<text class="control-label" :style="textStyle">扬声器</text>
+						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? '已开启' : '已关闭' }}</text>
+					</view>
+				</view>
+			</slot>
+			<slot name="control-extra" />
+		</view>
+		<slot name="footer" />
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { groupGridLayout, createGroupMeasurements, stageStyle, STAGE_PADDING, CARD_GAP } from '../../src/ui/groupGridLayout'
+	import { ref, computed, watch, nextTick, onMounted, getCurrentInstance } from 'vue'
+	import { useCallUi } from '../../composables/useCallUi'
+	import AgoraCallIcon from '../agora-call-icon/agora-call-icon.uvue'
+	import AgoraVideoView from '@/uni_modules/em-agora-rtc-uts-x/components/agora-video-view/agora-video-view.uvue'
+	import {
+		RTC_CONNECTION_STATE,
+		REMOTE_MEDIA_STATE
+	} from '@/uni_modules/em-agora-rtc-uts-x/rtc-facade'
+
+	// 原生 ref 可能晚于 nextTick 就绪；按帧有限次重试，避免恢复摄像头后停在黑屏。
+	const VIDEO_BIND_RETRY_DELAY_MS = 80
+	const VIDEO_BIND_MAX_ATTEMPTS = 6
+
+	const props = withDefaults(defineProps<{
+		appId?: string
+		channelName?: string
+		token?: string
+		uid?: number | string
+		mediaType?: string
+		autoJoin?: boolean
+		title?: string
+		showHeader?: boolean
+		showControls?: boolean
+		initialAudioMuted?: boolean
+		initialVideoMuted?: boolean
+		videoEncoderWidth?: number
+		videoEncoderHeight?: number
+		videoEncoderFrameRate?: number
+		videoOrientationMode?: string
+		theme?: Record<string, string>
+		columns?: number
+		maxRemoteUsers?: number
+		cardAspectRatio?: number
+		pendingParticipants?: any[]
+		remoteProfiles?: Record<string, any>
+	}>(), {
+		appId: '',
+		channelName: '',
+		token: '',
+		uid: 0,
+		mediaType: 'video',
+		autoJoin: true,
+		title: '',
+		showHeader: true,
+		showControls: true,
+		initialAudioMuted: false,
+		initialVideoMuted: false,
+		videoEncoderWidth: 960,
+		videoEncoderHeight: 540,
+		videoEncoderFrameRate: 24,
+		videoOrientationMode: 'adaptive',
+		theme: () => ({}),
+		columns: 3,
+		maxRemoteUsers: 0,
+		cardAspectRatio: 0,
+		pendingParticipants: () => [],
+		remoteProfiles: () => ({})
+	})
+
+	const emit = defineEmits([
+		'ready', 'joining', 'joined', 'left', 'user-joined', 'user-offline',
+		'remote-video-state-changed', 'remote-audio-state-changed',
+		'state-change', 'error', 'hangup', 'audio-changed', 'video-changed',
+		'camera-changed', 'speaker-changed', 'connection-changed', 'remote-user-click'
+	])
+
+	const ui = useCallUi(props, emit, {
+		onCallJoined,
+		onCallLeft,
+		onRemoteUserJoined,
+		onRemoteUserOffline,
+		onRemoteVideoState,
+		onRemoteAudioState,
+		onVideoSizeChanged,
+		onConnectionFailure,
+		onConnectionStateChanged,
+		onPreviewResumed,
+		onLocalVideoChanged,
+		beforeCallDispose
+	})
+
+	const {
+		session, callState, disposed, localUid,
+		audioMuted, videoMuted, speakerphoneEnabled,
+		reconnecting, statusText, lastError, windowWidth, windowHeight,
+		safeAreaTop, safeAreaBottom, isVideo, joined, joining, canJoin,
+		isPermissionError, rootStyle, headerStyle, textStyle, mutedTextStyle,
+		statusTextStyle, errorTextStyle, placeholderStyle, controlStyle,
+		controlOffStyle, accentStyle, dangerStyle,
+		join, hangUp, setAudioMuted, setVideoMuted,
+		switchCamera, setSpeakerphoneEnabled,
+		reportError, reportVideoBindError, logVideoViewApi
+	} = ui
+
+	// 各成员展示状态（组件自有，与 composable 的会话状态区分）
+	const remoteUids = ref<number[]>([])
+	const remoteVideoOffUids = ref<number[]>([])
+	const remoteAudioMutedUids = ref<number[]>([])
+	// 展开到顶部主窗口的 UID；null 表示全部成员都在网格中（默认）。
+	const expandedUid = ref<number | null>(null)
+	// 各成员视频流尺寸（已按 rotation 归一）。
+	const videoSizes = ref<Record<string, { width: number; height: number }>>({})
+	const gridViewport = ref({ width: 0, height: 0 })
+	const remoteAvatarFailed = ref<Record<string, boolean>>({})
+	const pendingAvatarFailed = ref<Record<string, boolean>>({})
+
+	// ref 名 → { view, uid, ready }；原生实例不能放进响应式，也不能被代理。
+	const videoBindings: Record<string, { view: any; uid: number; ready: boolean }> = {}
+	let videoBindRetryTimer: ReturnType<typeof setTimeout> | null = null
+	// 动态 ref 收集：函数 ref 在 v-for 中按 uid 唯一命名，卸载时 el 为 null。
+	const videoRefs: Record<string, any> = {}
+	const instance = getCurrentInstance()
+
+	function setVideoRef(name: string, el: any) {
+		if (el) videoRefs[name] = el
+		else delete videoRefs[name]
+	}
+	function getVideoRef(name: string) {
+		const value = videoRefs[name]
+		return Array.isArray(value) ? value[0] : value
+	}
+
+	const defaultTitle = computed(() => isVideo.value ? '多人音视频通话' : '多人语音通话')
+	const headerHeight = computed(() => safeAreaTop.value + 52)
+	const headerContainerStyle = computed(() => ({
+		...headerStyle.value,
+		paddingTop: safeAreaTop.value + 'px',
+		height: headerHeight.value + 'px'
+	}))
+	const memberCount = computed(() => remoteUids.value.length + 1)
+	const showStatus = computed(() => {
+		if (isPermissionError.value || lastError.value) return true
+		if (joining.value || reconnecting.value) return true
+		if (joined.value && remoteUids.value.length === 0) return true
+		if (hiddenRemoteCount.value > 0) return true
+		return canJoin.value && (!props.autoJoin || Boolean(lastError.value))
+	})
+	const normalizedColumns = computed(() => Math.max(1, Math.min(4, Math.round(Number(props.columns) || 3))))
+	const normalizedAspectRatio = computed(() => {
+		const custom = Number(props.cardAspectRatio)
+		if (Number.isFinite(custom) && custom > 0) return custom
+		return isVideo.value ? 3 / 4 : 1
+	})
+	const displayRemoteUids = computed(() => {
+		const limit = Math.max(0, Math.floor(Number(props.maxRemoteUsers) || 0))
+		return limit > 0 ? remoteUids.value.slice(0, limit) : remoteUids.value
+	})
+	const hiddenRemoteCount = computed(() => Math.max(0, remoteUids.value.length - displayRemoteUids.value.length))
+	const participantCount = computed(() => displayRemoteUids.value.length + props.pendingParticipants.length + 1)
+	const expanded = computed(() => {
+		if (!isVideo.value || expandedUid.value === null) return false
+		const target = Number(expandedUid.value)
+		return target === 0 || displayRemoteUids.value.indexOf(target) !== -1
+	})
+	const expandedRemoteIndex = computed(() => {
+		if (!expanded.value || Number(expandedUid.value) === 0) return -1
+		return displayRemoteUids.value.indexOf(Number(expandedUid.value))
+	})
+	/** 网格列数：1~4 人平铺最多 2 列（单卡居中 / 1×2 / 上2下1 / 2×2 田字格），5 人起或展开缩略行按 normalizedColumns（默认 3，可配 1~4）。 */
+	const gridColumns = computed(() => {
+		const max = normalizedColumns.value
+		if (expanded.value) return max
+		return participantCount.value <= 4 ? Math.min(2, max) : max
+	})
+	const remainingCount = computed(() => Math.max(0, participantCount.value - (expanded.value ? 1 : 0)))
+	// Android Vapor 首帧可能只有默认窗口宽度，放大和还原都使用同一实测视口。
+	const stageWidth = computed(() => isVideo.value && gridViewport.value.width > 0
+		? gridViewport.value.width : windowWidth.value)
+	const featuredWidth = computed(() => Math.max(120, stageWidth.value - STAGE_PADDING * 2))
+	const gridLayout = computed(() => {
+		if (!isVideo.value || expanded.value) return null
+		return groupGridLayout(gridViewport.value.width, gridViewport.value.height,
+			participantCount.value, gridColumns.value, normalizedAspectRatio.value, CARD_GAP)
+	})
+	// Vapor 5.34 会把模板多个分支中的 .metrics 提前读取，首帧和放大时必须提供非空值。
+	const overlayMetrics = computed(() => gridLayout.value?.metrics ?? {
+		cameraHint: '摄像头已关闭', compact: false, hintStyle: {}, muteStyle: {}
+	})
+	const gridStyle = computed(() => gridLayout.value?.gridStyle ?? ({
+		width: featuredWidth.value + 'px',
+		justifyContent: 'center'
+	}))
+	/** 仅在视口还未测量到时估算控制栏高度。 */
+	const estimatedControlsHeight = computed(() => {
+		const actionRow = 76 + 8 + 16 + 20
+		const videoRow = isVideo.value ? (64 + 8 + 16 + 2 + 14 + 10) : 0
+		return safeAreaBottom.value + 18 + actionRow + videoRow
+	})
+	const cardWidth = computed(() => {
+		if (gridLayout.value) return gridLayout.value.cardWidth
+		const columns = gridColumns.value
+		const totalGap = Math.max(0, columns - 1) * CARD_GAP
+		const available = featuredWidth.value - totalGap
+		return Math.max(64, Math.floor(available / columns))
+	})
+	const cardHeight = computed(() => gridLayout.value?.cardHeight ?? Math.max(88, Math.floor(cardWidth.value / normalizedAspectRatio.value)))
+	/** 主窗口先按卡片比例等比放大，再限制在头部、控制栏和底部一行网格之外的空间内。 */
+	const availableMainHeight = computed(() => {
+		const viewportHeight = gridViewport.value.height ||
+			(windowHeight.value - headerHeight.value - estimatedControlsHeight.value)
+		return Math.max(140, viewportHeight - cardHeight.value - CARD_GAP - STAGE_PADDING - 8)
+	})
+	const expandedVideoSize = computed(() => {
+		if (!expanded.value) return null
+		return videoSizes.value[String(expandedUid.value)] || null
+	})
+	/** 主窗口优先跟随视频流比例，拿不到尺寸时回退到卡片比例。 */
+	const expandedAspectRatio = computed(() => {
+		const size = expandedVideoSize.value
+		if (size && size.width > 0 && size.height > 0) return size.width / size.height
+		return normalizedAspectRatio.value
+	})
+	const featuredHeight = computed(() => {
+		const desired = Math.round(featuredWidth.value / expandedAspectRatio.value)
+		return Math.max(140, Math.min(desired, availableMainHeight.value))
+	})
+	const featuredCardStyle = computed(() => ({
+		width: featuredWidth.value + 'px',
+		height: featuredHeight.value + 'px',
+		backgroundColor: props.theme.cardBackgroundColor || '#1b1e25'
+	}))
+	const featuredVideoStyle = computed(() => ({
+		width: featuredWidth.value + 'px',
+		height: featuredHeight.value + 'px'
+	}))
+	/** 展开主窗口的占位高度，让底部网格从主窗口下方开始。 */
+	const featuredSpacerStyle = computed(() => ({
+		width: featuredWidth.value + 'px',
+		height: featuredHeight.value + 'px',
+		marginRight: '0px',
+		marginBottom: CARD_GAP + 'px'
+	}))
+	const cardStyle = computed(() => ({
+		width: cardWidth.value + 'px',
+		height: cardHeight.value + 'px',
+		backgroundColor: props.theme.cardBackgroundColor || '#1b1e25'
+	}))
+	const videoStyle = computed(() => ({
+		width: cardWidth.value + 'px',
+		height: cardHeight.value + 'px'
+	}))
+	const flowPlaceholderBoxStyle = computed(() => ({
+		...videoStyle.value,
+		paddingBottom: (gridLayout.value?.metrics.compact ? 16 : cardWidth.value < 136 ? 20 : 14) + 'px'
+	}))
+	const flowAvatarMetrics = computed(() => {
+		if (gridLayout.value) return gridLayout.value.metrics.avatar
+		if (cardWidth.value < 100) return { size: 36, fontSize: 14 }
+		if (cardWidth.value < 136) return { size: 44, fontSize: 16 }
+		return { size: 54, fontSize: 18 }
+	})
+	const flowAvatarStyle = computed(() => {
+		const { size } = flowAvatarMetrics.value
+		const half = Math.round(size / 2)
+		return {
+			...accentStyle.value,
+			width: size + 'px',
+			height: size + 'px',
+			borderRadius: half + 'px'
+		}
+	})
+	const flowAvatarImageStyle = computed(() => {
+		const { size } = flowAvatarMetrics.value
+		const half = Math.round(size / 2)
+		return {
+			width: size + 'px',
+			height: size + 'px',
+			borderRadius: half + 'px'
+		}
+	})
+	const flowAvatarTextStyle = computed(() => {
+		const { size, fontSize } = flowAvatarMetrics.value
+		return {
+			fontSize: fontSize + 'px',
+			lineHeight: size + 'px'
+		}
+	})
+	const cardLabelStyle = computed(() => ({
+		color: props.theme.textColor || '#ffffff'
+	}))
+	const flowLabelStyle = computed(() => {
+		if (gridLayout.value?.metrics.compact) {
+			return { ...cardLabelStyle.value, ...gridLayout.value.metrics.labelStyle }
+		}
+		const width = cardWidth.value
+		if (width < 100) {
+			return {
+				...cardLabelStyle.value,
+				left: '6px',
+				bottom: '6px',
+				padding: '2px 6px',
+				fontSize: '11px',
+				maxWidth: Math.max(40, width - 12) + 'px'
+			}
+		}
+		if (width < 136) {
+			return {
+				...cardLabelStyle.value,
+				left: '8px',
+				bottom: '8px',
+				padding: '3px 8px',
+				fontSize: '11px',
+				maxWidth: Math.max(56, width - 16) + 'px'
+			}
+		}
+		return {
+			...cardLabelStyle.value,
+			left: '10px',
+			bottom: '10px',
+			padding: '4px 10px',
+			fontSize: '12px',
+			maxWidth: Math.max(72, width - 20) + 'px'
+		}
+	})
+	const controlItemWidth = computed(() => Math.floor((stageWidth.value - 32) / 3))
+	const controlItemStyle = computed(() => ({
+		width: controlItemWidth.value + 'px'
+	}))
+	const controlsStyle = computed(() => ({
+		paddingBottom: (safeAreaBottom.value + 18) + 'px'
+	}))
+
+	function clearVideoBindRetry() {
+		if (!videoBindRetryTimer) return
+		clearTimeout(videoBindRetryTimer)
+		videoBindRetryTimer = null
+	}
+
+	/** 当前应当存在的“ref → UID”映射；所有已展示成员始终共用同一批视图。 */
+	function desiredVideoWindows() {
+		if (!isVideo.value || !joined.value) return []
+		if (!session.engineReady) return []
+		const windows = [{ ref: 'localGridVideo', uid: 0 }]
+		displayRemoteUids.value.forEach((uid) => {
+			windows.push({ ref: 'remoteVideo' + uid, uid: Number(uid) })
+		})
+		return windows
+	}
+
+	/** 用记录的实例解绑：ref 已指向新实例时，旧 Canvas 仍需要被清理。 */
+	function unbindVideoWindow(refName: string) {
+		const binding = videoBindings[refName]
+		delete videoBindings[refName]
+		if (!binding || !binding.view || typeof binding.view.unbindVideo !== 'function') return
+		const returnValue = binding.view.unbindVideo()
+		const result = returnValue === null || returnValue === undefined ? null : Number(returnValue)
+		logVideoViewApi('unbindVideo', refName, binding.uid, result)
+	}
+
+	function bindVideoWindow(item: { ref: string; uid: number; view: any }) {
+		const view = item.view
+		if (!view || typeof view.bindVideo !== 'function') return
+		const returnValue = view.bindVideo(Number(item.uid))
+		const result = returnValue === null || returnValue === undefined ? null : Number(returnValue)
+		logVideoViewApi('bindVideo', item.ref, item.uid, result)
+		videoBindings[item.ref] = {
+			view,
+			uid: Number(item.uid),
+			// uvue 标准组件 bindVideo 同步返回结果，0 表示成功；不暴露 nvue 的 viewReady。
+			ready: result === 0
+		}
+	}
+
+	/**
+	 * 统一绑定主窗口与网格窗口。
+	 * 1. 先统一解绑所有需要变更或不再需要的窗口，再统一绑定，避免同一 UID 的
+	 *    Canvas 被旧窗口的解绑清掉；
+	 * 2. 原生视图常驻，关闭摄像头或远端 STOPPED 时只叠加占位层，不卸载视图；
+	 * 3. ref 或原生布局晚于 nextTick 就绪时按帧有限次重试。
+	 */
+	function bindVideoWindows(options?: { force?: boolean; refs?: string[]; attempt?: number }) {
+		const force = Boolean(options && options.force)
+		const attempt = Math.max(0, Number(options && options.attempt) || 0)
+		const scope = options && Array.isArray(options.refs) ? options.refs : null
+		const inScope = (refName: string) => !scope || scope.indexOf(refName) !== -1
+		clearVideoBindRetry()
+		if (disposed.value || !isVideo.value) return
+		if (!session.engineReady) return
+		nextTick(() => {
+			if (disposed.value || !isVideo.value || !session.engineReady) return
+			const desired = desiredVideoWindows()
+			const desiredRefs: Record<string, { ref: string; uid: number }> = {}
+			desired.forEach((item) => {
+				desiredRefs[item.ref] = item
+			})
+			const toBind: { ref: string; uid: number; view: any }[] = []
+			let pending = false
+
+			// 第一阶段：解绑不再需要、实例变化、UID 变化或强制重绑的窗口。
+			Object.keys(videoBindings).forEach((refName) => {
+				if (!inScope(refName)) return
+				const target = desiredRefs[refName]
+				if (!target) {
+					unbindVideoWindow(refName)
+					return
+				}
+				const view = getVideoRef(refName)
+				if (!view) {
+					pending = true
+					return
+				}
+				const binding = videoBindings[refName]
+				if (force || binding.view !== view || binding.uid !== target.uid) {
+					unbindVideoWindow(refName)
+					toBind.push({ ref: refName, uid: target.uid, view })
+					return
+				}
+				// 标准组件没有 viewReady 补状态；失败时下一轮必须真正重试 bindVideo。
+				if (binding.ready !== true) {
+					unbindVideoWindow(refName)
+					toBind.push({ ref: refName, uid: target.uid, view })
+					pending = true
+				}
+			})
+
+			// 第二阶段：补上尚未记录的窗口，再统一绑定。
+			desired.forEach((item) => {
+				if (!inScope(item.ref)) return
+				if (videoBindings[item.ref]) return
+				if (toBind.some((bind) => bind.ref === item.ref)) return
+				const view = getVideoRef(item.ref)
+				if (!view) {
+					pending = true
+					return
+				}
+				toBind.push({ ref: item.ref, uid: item.uid, view })
+			})
+			toBind.forEach((item) => bindVideoWindow(item))
+
+			if (pending && attempt < VIDEO_BIND_MAX_ATTEMPTS) {
+				videoBindRetryTimer = setTimeout(() => {
+					videoBindRetryTimer = null
+					bindVideoWindows({ force, refs: scope || undefined, attempt: attempt + 1 })
+				}, VIDEO_BIND_RETRY_DELAY_MS)
+			}
+		})
+	}
+
+	/** 离开、连接失败和销毁前统一清理主窗口与所有网格 Canvas。 */
+	function unbindAllVideos() {
+		clearVideoBindRetry()
+		Object.keys(videoBindings).forEach((refName) => unbindVideoWindow(refName))
+	}
+
+	function isRemoteAudioMuted(uid: number) {
+		return remoteAudioMutedUids.value.indexOf(Number(uid)) !== -1
+	}
+	function remoteProfile(uid: number) {
+		return props.remoteProfiles[String(uid)] || null
+	}
+	function remoteDisplayName(uid: number) {
+		const profile = remoteProfile(uid)
+		return profile && (profile.nickname || profile.userId) ? (profile.nickname || profile.userId) : String(uid)
+	}
+	function remoteInitial(uid: number) {
+		const name = String(remoteDisplayName(uid) || '')
+		return name ? name.slice(0, 1) : '?'
+	}
+	function remoteAvatarURL(uid: number) {
+		const key = String(uid)
+		if (remoteAvatarFailed.value[key]) return ''
+		const profile = remoteProfile(uid)
+		return profile && profile.avatarURL ? profile.avatarURL : ''
+	}
+	function markRemoteAvatarFailed(uid: number) {
+		if (remoteAvatarFailed.value[String(uid)]) return
+		remoteAvatarFailed.value = { ...remoteAvatarFailed.value, [String(uid)]: true }
+	}
+	function pendingAvatarURL(participant: any) {
+		if (!participant || !participant.avatarURL) return ''
+		if (pendingAvatarFailed.value[participant.userId]) return ''
+		return participant.avatarURL
+	}
+	function markPendingAvatarFailed(userId: string) {
+		if (!userId || pendingAvatarFailed.value[userId]) return
+		pendingAvatarFailed.value = { ...pendingAvatarFailed.value, [userId]: true }
+	}
+	function pendingInitial(participant: any) {
+		const name = String((participant && (participant.nickname || participant.userId)) || '')
+		return name ? name.slice(0, 1) : '?'
+	}
+	function pendingHint(participant: any) {
+		return participant && participant.state === 'accepted' ? '正在加入' : '等待接听'
+	}
+	function isExpandedUid(uid: number) {
+		return expanded.value && Number(expandedUid.value) === Number(uid)
+	}
+	function remoteFlowIndex(remoteIndex: number) {
+		const localOffset = isExpandedUid(0) ? 0 : 1
+		const expIdx = expandedRemoteIndex.value
+		const expandedBefore = expIdx !== -1 && expIdx < remoteIndex ? 1 : 0
+		return localOffset + remoteIndex - expandedBefore
+	}
+	function pendingFlowIndex(pendingIndex: number) {
+		const activeInFlow = 1 + displayRemoteUids.value.length - (expanded.value ? 1 : 0)
+		return activeInFlow + pendingIndex
+	}
+	function isFlowRowEnd(flowIndex: number) {
+		const cols = gridColumns.value
+		if (cols <= 1) return true
+		if ((flowIndex + 1) % cols === 0) return true
+		return flowIndex >= remainingCount.value - 1
+	}
+	function flowCardStyle(flowIndex: number) {
+		if (gridLayout.value) {
+			return {
+				...cardStyle.value,
+				...gridLayout.value.positions[flowIndex],
+				position: 'absolute',
+				marginRight: '0px',
+				marginBottom: '0px'
+			}
+		}
+		return {
+			...cardStyle.value,
+			position: 'relative',
+			zIndex: 1,
+			marginRight: isFlowRowEnd(flowIndex) ? '0px' : CARD_GAP + 'px',
+			marginBottom: CARD_GAP + 'px',
+			borderRadius: '12px'
+		}
+	}
+	/** 展开的卡片绝对定位到顶部并放大，其余卡片按网格排列且行末消除右间距、尾行居中。 */
+	function tileStyle(uid: number, flowIndex = 0) {
+		if (isExpandedUid(uid)) {
+			return {
+				...featuredCardStyle.value,
+				position: 'absolute',
+				left: '0px',
+				top: '0px',
+				zIndex: 2,
+				marginRight: '0px',
+				marginBottom: '0px',
+				borderRadius: '14px'
+			}
+		}
+		return flowCardStyle(flowIndex)
+	}
+	function tileVideoStyle(uid: number) {
+		return isExpandedUid(uid) ? featuredVideoStyle.value : videoStyle.value
+	}
+	function tilePlaceholderBoxStyle(uid: number) {
+		if (isExpandedUid(uid)) {
+			return {
+				...featuredVideoStyle.value,
+				paddingBottom: '16px'
+			}
+		}
+		return flowPlaceholderBoxStyle.value
+	}
+	function tileAvatarStyle(uid: number) {
+		if (isExpandedUid(uid)) {
+			return {
+				...accentStyle.value,
+				width: '60px',
+				height: '60px',
+				borderRadius: '30px'
+			}
+		}
+		return flowAvatarStyle.value
+	}
+	function tileAvatarImageStyle(uid: number) {
+		if (isExpandedUid(uid)) {
+			return {
+				width: '60px',
+				height: '60px',
+				borderRadius: '30px'
+			}
+		}
+		return flowAvatarImageStyle.value
+	}
+	function tileAvatarTextStyle(uid: number) {
+		if (isExpandedUid(uid)) {
+			return {
+				fontSize: '20px',
+				lineHeight: '60px'
+			}
+		}
+		return flowAvatarTextStyle.value
+	}
+	function tileLabelStyle(uid: number) {
+		if (isExpandedUid(uid)) {
+			return {
+				...cardLabelStyle.value,
+				left: '10px',
+				bottom: '10px',
+				padding: '4px 10px',
+				fontSize: '12px',
+				maxWidth: Math.max(80, featuredWidth.value - 20) + 'px'
+			}
+		}
+		return flowLabelStyle.value
+	}
+	/** 点击卡片：视频模式下展开到主窗口 / 收回 / 切换；语音模式保持 1:1 紧凑宫格，仅透传点击事件。 */
+	function handleGridTap(uid: number) {
+		const target = Number(uid)
+		if (target !== 0 && !remoteUids.value.includes(target)) return
+		if (!isVideo.value) {
+			if (target !== 0) {
+				emit('remote-user-click', { uid: target })
+			}
+			return
+		}
+		if (isExpandedUid(target)) {
+			collapseMain()
+			return
+		}
+		expandedUid.value = target
+		if (target !== 0) {
+			emit('remote-user-click', { uid: target })
+		}
+		// 不重建视图、不重绑 UID：只改布局，避免安卓重建 Canvas 后黑屏。
+	}
+	/** 点击主窗口：收回网格，恢复自适应宫格排列。 */
+	function collapseMain() {
+		if (!expanded.value) return
+		expandedUid.value = null
+	}
+	const gridScroll = ref<any>(null)
+	const groupControls = ref<any>(null)
+	function observeLayout(notify: () => void) {
+		if (typeof UniResizeObserver === 'undefined' || !gridScroll.value || !groupControls.value) return
+		let observer: any
+		try {
+			observer = new UniResizeObserver(() => notify())
+			observer.observe(gridScroll.value)
+			observer.observe(groupControls.value)
+			return () => observer.disconnect()
+		} catch (error) {
+			observer?.disconnect()
+			console.warn('[CallKit] Using periodic layout measurements', error)
+		}
+	}
+	const gridMeasure = createGroupMeasurements(
+		fn => nextTick(fn),
+		(_target, done) => {
+			if (typeof uni === 'undefined' || typeof (uni as any).createSelectorQuery !== 'function') return done(0, 0)
+			;(uni as any).createSelectorQuery().in(instance?.proxy).select('.grid-scroll').boundingClientRect((rect: any) => {
+				done(rect?.width, rect?.height)
+			}).exec()
+		},
+		(width, height) => {
+			if (width !== gridViewport.value.width || height !== gridViewport.value.height) {
+				gridViewport.value = { width, height }
+			}
+		}
+	)
+	function scheduleGridMeasure() {
+		gridMeasure.update(isVideo.value && !disposed.value, expanded.value, observeLayout)
+	}
+	watch([isVideo, expanded, windowWidth, windowHeight, safeAreaTop, safeAreaBottom,
+		() => props.showHeader, () => props.showControls, joined, showStatus, statusText,
+		hiddenRemoteCount, canJoin, () => props.autoJoin, lastError], scheduleGridMeasure)
+
+	function onCallJoined() {
+		bindVideoWindows()
+	}
+	function onCallLeft() {
+		unbindAllVideos()
+		remoteUids.value = []
+		remoteVideoOffUids.value = []
+		remoteAudioMutedUids.value = []
+		// 重置时清空头像失败缓存，避免下次同 UID 头像被永久跳过。
+		remoteAvatarFailed.value = {}
+		pendingAvatarFailed.value = {}
+		videoSizes.value = {}
+		expandedUid.value = null
+	}
+	function onRemoteUserJoined(data: any) {
+		const uid = Number(data.uid)
+		if (!remoteUids.value.includes(uid)) remoteUids.value.push(uid)
+		remoteVideoOffUids.value = remoteVideoOffUids.value.filter((item) => item !== uid)
+		remoteAudioMutedUids.value = remoteAudioMutedUids.value.filter((item) => item !== uid)
+		// 展开的远端被 maxRemoteUsers 挤出展示列表时收回网格。
+		if (expandedUid.value !== null && expandedUid.value !== 0 &&
+			!displayRemoteUids.value.includes(expandedUid.value)) {
+			expandedUid.value = null
+		}
+		bindVideoWindows()
+	}
+	function onRemoteUserOffline(data: any) {
+		const uid = Number(data.uid)
+		if (expandedUid.value === uid) expandedUid.value = null
+		if (videoSizes.value[String(uid)]) {
+			const nextSizes = { ...videoSizes.value }
+			delete nextSizes[String(uid)]
+			videoSizes.value = nextSizes
+		}
+		remoteUids.value = remoteUids.value.filter((item) => item !== uid)
+		remoteVideoOffUids.value = remoteVideoOffUids.value.filter((item) => item !== uid)
+		remoteAudioMutedUids.value = remoteAudioMutedUids.value.filter((item) => item !== uid)
+		bindVideoWindows()
+	}
+	/** STOPPED 时只用占位层覆盖最后一帧，不卸载原生视图。 */
+	function onRemoteVideoState(data: any) {
+		const uid = Number(data.uid)
+		if (!remoteUids.value.includes(uid)) return
+		const state = Number(data.state)
+		if (state === REMOTE_MEDIA_STATE.STOPPED) {
+			if (!remoteVideoOffUids.value.includes(uid)) remoteVideoOffUids.value.push(uid)
+		}
+		if (state === REMOTE_MEDIA_STATE.STARTING || state === REMOTE_MEDIA_STATE.DECODING) {
+			remoteVideoOffUids.value = remoteVideoOffUids.value.filter((item) => item !== uid)
+			bindVideoWindows()
+		}
+	}
+	/** 网格中展示每个远端成员的麦克风状态。 */
+	function onRemoteAudioState(data: any) {
+		const uid = Number(data.uid)
+		if (!remoteUids.value.includes(uid)) return
+		const state = Number(data.state)
+		const muted = state === REMOTE_MEDIA_STATE.STOPPED
+		const listed = remoteAudioMutedUids.value.indexOf(uid) !== -1
+		if (muted && !listed) remoteAudioMutedUids.value.push(uid)
+		if (!muted) remoteAudioMutedUids.value = remoteAudioMutedUids.value.filter((item) => item !== uid)
+	}
+	/** 记录各成员视频流尺寸，主窗口宽度占满、高度按流比例计算。 */
+	function onVideoSizeChanged(data: any) {
+		const uid = Number(data.uid)
+		const width = Number(data.width)
+		const height = Number(data.height)
+		if (!(width > 0) || !(height > 0)) return
+		const rotation = Number(data.rotation) || 0
+		const displayWidth = rotation % 180 === 0 ? width : height
+		const displayHeight = rotation % 180 === 0 ? height : width
+		const key = String(uid)
+		const current = videoSizes.value[key]
+		if (current && current.width === displayWidth && current.height === displayHeight) return
+		videoSizes.value = {
+			...videoSizes.value,
+			[key]: { width: displayWidth, height: displayHeight }
+		}
+	}
+	function onConnectionFailure() {
+		// 连接失败时先解绑，避免原生视图停留并显示最后一帧。
+		unbindAllVideos()
+	}
+	function onConnectionStateChanged(data: any) {
+		if (Number(data.state) === RTC_CONNECTION_STATE.CONNECTED && joined.value) {
+			bindVideoWindows({ force: true })
+		}
+	}
+	function onPreviewResumed() {
+		bindVideoWindows({ force: true })
+	}
+	/** 恢复采集后强制重绑本地窗口（可能在主窗口，也可能在网格）。 */
+	function onLocalVideoChanged(muted: boolean) {
+		if (muted) return
+		bindVideoWindows({ force: true, refs: ['localGridVideo'] })
+	}
+	function beforeCallDispose() {
+		gridMeasure.stop()
+		unbindAllVideos()
+	}
+
+	function toggleAudio() {
+		setAudioMuted(!audioMuted.value).catch((error) => reportError(error))
+	}
+	function toggleVideo() {
+		setVideoMuted(!videoMuted.value).catch((error) => reportError(error))
+	}
+	function flipCamera() {
+		switchCamera().catch((error) => reportError(error))
+	}
+	function toggleSpeaker() {
+		setSpeakerphoneEnabled(!speakerphoneEnabled.value).catch((error) => reportError(error))
+	}
+	function startJoin() {
+		join().catch(() => {})
+	}
+	function endCall() {
+		hangUp().catch((error) => reportError(error))
+	}
+
+	watch(() => props.maxRemoteUsers, () => {
+		if (expandedUid.value !== null && displayRemoteUids.value.indexOf(expandedUid.value) === -1) {
+			expandedUid.value = null
+		}
+		bindVideoWindows()
+	})
+
+	onMounted(() => {
+		scheduleGridMeasure()
+	})
+
+	defineExpose({ join, hangUp, setAudioMuted, setVideoMuted, switchCamera, setSpeakerphoneEnabled })
+</script>
+
+<style>
+	.group-call {
+		flex: 1;
+		position: relative;
+	}
+
+	.top-bar {
+		padding-left: 16px;
+		padding-right: 16px;
+		flex-direction: row;
+		align-items: center;
+		/* 默认内容只有右侧人数角标，标题用绝对定位居中；header 插槽可整体替换。 */
+		justify-content: flex-end;
+	}
+
+	.top-title {
+		position: absolute;
+		left: 80px;
+		right: 80px;
+		text-align: center;
+		font-size: 15px;
+	}
+
+	.member-badge {
+		height: 20px;
+		padding-left: 10px;
+		padding-right: 10px;
+		border-radius: 10px;
+		background-color: rgba(20, 22, 28, 0.92);
+		border-width: 1px;
+		border-color: rgba(255, 255, 255, 0.55);
+		align-items: center;
+		justify-content: center;
+	}
+
+	.member-badge-text {
+		color: #ffffff;
+		font-size: 11px;
+	}
+
+	.group-status {
+		padding: 2px 16px 6px;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.group-status-text {
+		font-size: 13px;
+	}
+
+	.group-hidden {
+		margin-top: 2px;
+		font-size: 12px;
+	}
+
+	.group-error {
+		font-size: 13px;
+		text-align: center;
+	}
+
+	.grid-scroll {
+		flex: 1;
+	}
+
+	.remote-grid {
+		position: relative;
+		flex-direction: row;
+		flex-wrap: wrap;
+	}
+
+	/* 覆盖在原生视频之上的透明层，保证点击能冒泡到卡片（收回 / 切换）。 */
+	.tap-layer {
+		position: absolute;
+		left: 0;
+		top: 0;
+		background-color: transparent;
+		z-index: 1;
+	}
+
+	.remote-card {
+		position: relative;
+		margin-right: 8px;
+		margin-bottom: 8px;
+		border-radius: 12px;
+		overflow: hidden;
+	}
+
+	.card-placeholder {
+		position: absolute;
+		left: 0;
+		top: 0;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.card-avatar {
+		width: 54px;
+		height: 54px;
+		border-radius: 27px;
+		color: #ffffff;
+		font-size: 18px;
+		text-align: center;
+		line-height: 54px;
+		align-items: center;
+		justify-content: center;
+		overflow: hidden;
+	}
+
+	/* [callkit-patch] 头像图与首字母、待入房占位卡片样式 */
+	.card-avatar-text {
+		color: #ffffff;
+		font-size: 18px;
+		line-height: 54px;
+		text-align: center;
+	}
+
+	.card-avatar-image {
+		width: 54px;
+		height: 54px;
+		border-radius: 27px;
+	}
+
+	.pending-card {
+		background-color: rgba(27, 30, 37, 0.92);
+	}
+
+	.pending-placeholder {
+		align-items: center;
+		justify-content: center;
+	}
+
+	.pending-avatar {
+		width: 54px;
+		height: 54px;
+		border-radius: 27px;
+		align-items: center;
+		justify-content: center;
+		overflow: hidden;
+	}
+
+	.pending-avatar-image {
+		width: 54px;
+		height: 54px;
+		border-radius: 27px;
+	}
+
+	.pending-avatar-text {
+		color: #ffffff;
+		font-size: 18px;
+		line-height: 54px;
+		text-align: center;
+	}
+
+	.placeholder-label {
+		margin-top: 6px;
+		font-size: 11px;
+	}
+
+	.card-label {
+		position: absolute;
+		left: 10px;
+		bottom: 10px;
+		font-size: 12px;
+		padding: 4px 10px;
+		border-radius: 12px;
+		background-color: rgba(0, 0, 0, 0.45);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.card-mute {
+		position: absolute;
+		right: 8px;
+		top: 8px;
+		width: 24px;
+		height: 24px;
+		border-radius: 12px;
+		background-color: rgba(0, 0, 0, 0.45);
+		align-items: center;
+		justify-content: center;
+	}
+
+	.group-controls {
+		flex-shrink: 0;
+		background-color: transparent;
+		padding-left: 16px;
+		padding-right: 16px;
+	}
+
+	.control-row {
+		flex-direction: row;
+		align-items: flex-start;
+		justify-content: flex-start;
+		margin-top: 10px;
+	}
+
+	.control-item {
+		align-items: center;
+	}
+
+	.control-button {
+		width: 64px;
+		height: 64px;
+		border-radius: 32px;
+		align-items: center;
+		justify-content: center;
+		border-width: 1px;
+		border-color: rgba(255, 255, 255, 0.22);
+	}
+
+	.control-label {
+		margin-top: 8px;
+		font-size: 12px;
+		text-align: center;
+	}
+
+	.control-state {
+		margin-top: 2px;
+		font-size: 11px;
+		text-align: center;
+	}
+
+	.group-control-text {
+		font-size: 14px;
+	}
+
+	.action-row {
+		margin-top: 20px;
+		flex-direction: row;
+		align-items: center;
+		justify-content: flex-start;
+	}
+
+	.hangup-button {
+		width: 76px;
+		height: 76px;
+		border-radius: 38px;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.hangup-label {
+		margin-top: 8px;
+		font-size: 12px;
+	}
+
+	.group-join {
+		margin-top: 8px;
+		width: 160px;
+		height: 44px;
+		border-radius: 22px;
+		align-items: center;
+		justify-content: center;
+	}
+</style>

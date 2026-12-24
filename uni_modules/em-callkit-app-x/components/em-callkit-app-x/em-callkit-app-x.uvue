@@ -1,0 +1,40 @@
+<template>
+	<!--
+		插件入口组件。DCloud 插件市场要求 component-vue 包内存在 components/<插件ID>，
+		这里作为同名入口直接复用通话舞台，一对一/群聊由 view.groupMode 自动分流。
+	-->
+	<em-call-stage :view="view" :theme="theme" :group-columns="groupColumns" :accept-text="acceptText"
+		:reject-text="rejectText" @accept="emit('accept')" @refuse="emit('refuse')" @hangup="emit('hangup')"
+		@audio-changed="emit('audio-changed', $event)" @video-changed="emit('video-changed', $event)"
+		@media-command-failed="emit('media-command-failed', $event)" @rtc-report="emit('rtc-report', $event)"
+		@error="emit('error', $event)" />
+</template>
+
+<script setup lang="ts">
+import EmCallStage from '../em-call-stage/em-call-stage.uvue'
+
+withDefaults(defineProps<{
+	/** 宿主推送的通话快照，结构见 em-call-stage 的 view */
+	view: Record<string, any>
+	theme?: Record<string, string>
+	groupColumns?: number
+	acceptText?: string
+	rejectText?: string
+}>(), {
+	theme: () => ({}),
+	groupColumns: 3,
+	acceptText: '接听',
+	rejectText: '拒绝'
+})
+
+const emit = defineEmits([
+	'accept',
+	'refuse',
+	'hangup',
+	'audio-changed',
+	'video-changed',
+	'media-command-failed',
+	'rtc-report',
+	'error'
+])
+</script>

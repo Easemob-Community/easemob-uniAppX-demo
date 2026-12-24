@@ -13,6 +13,7 @@ import { contactDisplayNameOf } from '../store/contact'
 import { clearDraft } from '../store/draft'
 import { createLogger } from '../utils/logger'
 import { multiBodyPreviewOf } from '../utils/multi-body'
+import { callInvitePreviewOf, customMessagePreviewOf, isCallInviteSignalExt } from '../utils/call'
 import { multiBodyPreviewFromWire } from './message-body'
 import type { EmConversationItem } from '../types'
 import { useLocale } from '../use/useLocale'
@@ -62,6 +63,13 @@ export class EmConversationDomain {
   private muteSyncPromise: Promise<void> | null = null
   private muteSyncRerun = false
   private muteExpiryTimerByConversationId: Record<string, ReturnType<typeof setTimeout>> = {}
+  // 通话邀请文本信令与通话结束 rtcCallRecord 均会被 SDK 计入会话未读（单通未接来电会产生 +2）；
+  // 记录会话外收到的 invite callId，待同 callId 的 rtcCallRecord 到达时本地抵消 1 条重复未读，清未读时一并归零
+  private pendingCallInviteIdsByConversationId: Record<string, string[]> = {}
+  private deductedCallRecordIdsByConversationId: Record<string, Record<string, boolean>> = {}
+  private callUnreadDeductionByConversationId: Record<string, number> = {}
+  private rawSdkUnreadByConversationId: Record<string, number> = {}
+  private lastSdkMsgServerIdByConversationId: Record<string, string> = {}
 
   constructor(private ctx: EmChatContext, private messages: EmMessageDomain) {}
 
@@ -167,6 +175,7 @@ export class EmConversationDomain {
    *   服务端不清的话，下次 refreshSessionList/冷启动会把刚读过的会话又显示成未读。
    */
   clearUnread(conversationId: string, chatType: ConversationTypeValue, force = false): void {
+    this.clearCallUnreadTracking(conversationId)
     const item = findConversation(conversationId)
     if (item != null && item.unreadCount !== 0) {
       item.unreadCount = 0
@@ -198,6 +207,59 @@ export class EmConversationDomain {
     this.muteSyncRerun = false
     Object.keys(this.muteExpiryTimerByConversationId).forEach((id) => clearTimeout(this.muteExpiryTimerByConversationId[id]))
     this.muteExpiryTimerByConversationId = {}
+    this.clearCallUnreadTracking()
+  }
+
+  private clearCallUnreadTracking(conversationId?: string): void {
+    if (conversationId == null) {
+      this.pendingCallInviteIdsByConversationId = {}
+      this.deductedCallRecordIdsByConversationId = {}
+      this.callUnreadDeductionByConversationId = {}
+      this.rawSdkUnreadByConversationId = {}
+      this.lastSdkMsgServerIdByConversationId = {}
+      return
+    }
+    delete this.pendingCallInviteIdsByConversationId[conversationId]
+    delete this.deductedCallRecordIdsByConversationId[conversationId]
+    delete this.callUnreadDeductionByConversationId[conversationId]
+    delete this.rawSdkUnreadByConversationId[conversationId]
+    delete this.lastSdkMsgServerIdByConversationId[conversationId]
+  }
+
+  /** 记录非当前活跃会话收到的呼叫邀请信令 callId，供后续配对的 rtcCallRecord 抵消重复未读 */
+  noteIncomingCallInviteUnread(conversationId: string, callId: string): void {
+    if (conversationId === '' || callId === '') return
+    const list = this.pendingCallInviteIdsByConversationId[conversationId] ?? []
+    if (list.includes(callId)) return
+    list.push(callId)
+    if (list.length > 20) {
+      list.shift()
+    }
+    this.pendingCallInviteIdsByConversationId[conversationId] = list
+  }
+
+  /** 收到服务端 rtcCallRecord 时，若同会话此前已统计过同 callId 的 invite 未读，抵消 1 条重复未读 */
+  consumePairedCallRecordUnread(conversationId: string, callId: string, msgServerId: string): void {
+    if (conversationId === '' || callId === '') return
+    if (this.deductedCallRecordIdsByConversationId[conversationId]?.[callId] === true) return
+    const pending = this.pendingCallInviteIdsByConversationId[conversationId]
+    if (pending == null) return
+    const idx = pending.indexOf(callId)
+    if (idx < 0) return
+    pending.splice(idx, 1)
+    const deducted = this.deductedCallRecordIdsByConversationId[conversationId] ?? {}
+    deducted[callId] = true
+    this.deductedCallRecordIdsByConversationId[conversationId] = deducted
+    const nextDeduction = (this.callUnreadDeductionByConversationId[conversationId] ?? 0) + 1
+    this.callUnreadDeductionByConversationId[conversationId] = nextDeduction
+    // 若 onConversationListUpdate 先于 onMessage 到达，立即修正已写入 store 的未读展示值
+    if (msgServerId !== '' && this.lastSdkMsgServerIdByConversationId[conversationId] === msgServerId) {
+      const conv = findConversation(conversationId)
+      const rawUnread = this.rawSdkUnreadByConversationId[conversationId]
+      if (conv != null && rawUnread != null) {
+        conv.unreadCount = Math.max(0, rawUnread - nextDeduction)
+      }
+    }
   }
 
   pinConversation(conversationId: string, chatType: ConversationTypeValue, pinned: boolean): Promise<void> {
@@ -307,6 +369,7 @@ export class EmConversationDomain {
   removeConversationLocal(conversationId: string): void {
     this.invalidateConversationSettings(conversationId)
     this.clearMuteExpiry(conversationId)
+    this.clearCallUnreadTracking(conversationId)
     delete this.muteQueriedByKey[conversationMuteKey({ conversationId, conversationType: CONVERSATION_TYPE.SINGLE_CHAT })]
     delete this.muteQueriedByKey[conversationMuteKey({ conversationId, conversationType: CONVERSATION_TYPE.GROUP_CHAT })]
     this.messages.forgetStreams(conversationId)
@@ -402,7 +465,7 @@ export class EmConversationDomain {
     } else if (latest.type === MESSAGE_TYPE.FILE) {
       summary = t('message.file')
     } else if (latest.type === MESSAGE_TYPE.CUSTOM) {
-      summary = t('message.custom')
+      summary = customMessagePreviewOf(latest.customEvent, latest.customParams, latest.ext, t)
     } else if (latest.type === MESSAGE_TYPE.MULTI_BODY) {
       summary = multiBodyPreviewOf(latest.segments ?? [], t)
     }
@@ -639,12 +702,20 @@ export class EmConversationDomain {
     }
     const isPinned = keepLocalPin ? prev.isPinned : snapshotIsPinned
     const pinnedTime = isPinned ? (keepLocalPin ? prev.pinnedTime : snapshotPinnedTime) : 0
+    this.rawSdkUnreadByConversationId[c.conversationId] = c.unreadCount
+    this.lastSdkMsgServerIdByConversationId[c.conversationId] = c.lastMessage?.msgServerId ?? ''
+    if (c.unreadCount <= 0) {
+      this.clearCallUnreadTracking(c.conversationId)
+    }
+    const deduction = c.unreadCount > 0
+      ? Math.min(c.unreadCount, this.callUnreadDeductionByConversationId[c.conversationId] ?? 0)
+      : 0
     return {
       conversationId: c.conversationId,
       chatType,
       name: validName ? c.conversationName : (prev != null ? prev.name : fallbackName),
       avatar: (c.conversationAvatar ?? '') !== '' ? (c.conversationAvatar ?? '') : (prev != null ? prev.avatar : ''),
-      unreadCount: c.unreadCount,
+      unreadCount: c.unreadCount - deduction,
       lastMessageText: this.summaryOf(c.lastMessage),
       lastMessageTime: c.lastMessage?.timestamp ?? c.lastMessageAt ?? 0,
       isPinned,
@@ -658,9 +729,19 @@ export class EmConversationDomain {
     const { t } = useLocale()
     // 5.x type 为 'image'/'voice'，4.x 遗风为 'img'/'audio'，统一按字符串兼容两种
     const type = (last.type ?? '') as string
+    const ext = (last.ext ?? null) as Record<string, unknown> | null
+    const body = (last.body ?? {}) as Record<string, unknown>
     switch (type) {
-      case 'text':
-        return `${(last.body as Record<string, unknown>)['content'] ?? ''}`
+      case 'text': {
+        if (isCallInviteSignalExt(ext)) {
+          return callInvitePreviewOf(ext, t)
+        }
+        const content = `${body['content'] ?? ''}`
+        if (content === '[通话邀请]' || content === '[群通话邀请]') {
+          return callInvitePreviewOf(ext, t)
+        }
+        return content
+      }
       case 'img':
       case 'image':
         return t('message.image')
@@ -672,7 +753,12 @@ export class EmConversationDomain {
       case 'file':
         return t('message.file')
       case 'custom':
-        return t('message.custom')
+        return customMessagePreviewOf(
+          typeof body['event'] === 'string' ? body['event'] : '',
+          (body['params'] ?? null) as Record<string, unknown> | null,
+          ext,
+          t
+        )
       case 'multi_body':
         return multiBodyPreviewFromWire(last.body, t)
       case 'cmd':
@@ -682,8 +768,14 @@ export class EmConversationDomain {
         // refreshSessionList 的 lastMessage 存在 type='unknown' 但 body.content 有值的
         // wire 形态（实测：文本消息摘要拿到 unknown），兜底嗅探 content 当文本展示
         {
-          const content = (last.body as Record<string, unknown>)['content']
+          if (isCallInviteSignalExt(ext)) {
+            return callInvitePreviewOf(ext, t)
+          }
+          const content = body['content']
           if (typeof content === 'string' && content !== '') {
+            if (content === '[通话邀请]' || content === '[群通话邀请]') {
+              return callInvitePreviewOf(ext, t)
+            }
             return content
           }
         }

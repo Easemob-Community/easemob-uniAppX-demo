@@ -1,0 +1,129 @@
+import { RTC_ERROR_CATEGORY } from './rtc-constants.uts'
+
+export type RtcErrorOptions = {
+  category?: string
+  code?: number
+  operation?: string
+  reason?: number
+  cause?: Error
+  userMessage?: string
+}
+
+/** 统一错误对象；category 用于业务恢复，code/reason 用于原生诊断。 */
+export class RtcError extends Error {
+  category : string
+  code : number | null
+  operation : string
+  reason : number | null
+  userMessage : string
+  cause : Error | null
+
+  constructor(message : string, options : RtcErrorOptions = {} as RtcErrorOptions) {
+    super(message)
+    this.category = options.category ?? RTC_ERROR_CATEGORY.NATIVE
+    this.code = options.code ?? null
+    this.operation = options.operation ?? ''
+    this.reason = options.reason ?? null
+    this.userMessage = options.userMessage ?? message
+    this.cause = options.cause ?? null
+  }
+}
+
+function readNumber(data : UTSJSONObject, key : string) : number {
+  const value = data[key]
+  if (value == null) return 0
+  const parsed = parseInt(value.toString())
+  return isNaN(parsed) ? 0 : parsed
+}
+
+export function nativeErrorHint(code : number) : string {
+  switch (code) {
+    case -2:
+      return '参数无效'
+    case -17:
+      return '加入频道被拒绝，请退出残留连接后重试'
+    case -1001:
+      return 'RTC 引擎尚未创建，请先初始化'
+    case -1002:
+      return 'App ID 已变更，请先释放引擎后重新初始化'
+    case 101:
+      return 'App ID 无效'
+    case 109:
+      return 'Token 已过期，请重新生成'
+    case 110:
+      return 'Token 无效；启用 App Certificate 时不能为空'
+    default:
+      return ''
+  }
+}
+
+export function rtcErrorMessage(code : number) : string {
+  const hint = nativeErrorHint(code)
+  return hint.length > 0 ? hint : `RTC 错误 ${code}`
+}
+
+export function connectionErrorMessage(reason : number) : string {
+  switch (reason) {
+    case 6:
+      return 'App ID 无效'
+    case 7:
+      return '频道名无效'
+    case 8:
+      return 'Token 无效或未填写，请生成与频道和 UID 匹配的临时 Token'
+    case 9:
+      return 'Token 已过期，请重新生成'
+    case 10:
+      return '服务器拒绝连接，请检查 Token 和声网项目配置'
+    default:
+      return `连接失败（reason: ${reason}）`
+  }
+}
+
+/** 将双端数字返回码归一为稳定的业务类别。 */
+export function categorizeNativeError(code : number, operation : string = '') : string {
+  if (code == -2) return RTC_ERROR_CATEGORY.PARAMETER
+  if ([-1001, -1002, -17].indexOf(code) >= 0) return RTC_ERROR_CATEGORY.STATE
+  if ([101, 109, 110].indexOf(code) >= 0) return RTC_ERROR_CATEGORY.AUTH
+  const normalized = operation.toLowerCase()
+  if (normalized.indexOf('video') >= 0 || normalized.indexOf('preview') >= 0 ||
+    normalized.indexOf('camera') >= 0 || normalized.indexOf('audio') >= 0) {
+    return RTC_ERROR_CATEGORY.DEVICE
+  }
+  return RTC_ERROR_CATEGORY.SERVICE
+}
+
+/** connectionStateChanged(FAILED) 到 RtcError 的集中映射。 */
+export function createConnectionError(data : UTSJSONObject = {} as UTSJSONObject) : RtcError {
+  const reason = readNumber(data, 'reason')
+  let category = RTC_ERROR_CATEGORY.NETWORK
+  if (reason == 7) category = RTC_ERROR_CATEGORY.PARAMETER
+  if ([6, 8, 9, 10].indexOf(reason) >= 0) category = RTC_ERROR_CATEGORY.AUTH
+  const message = connectionErrorMessage(reason)
+  return new RtcError(message, {
+    category,
+    reason,
+    operation: 'joinChannel',
+    userMessage: message
+  } as RtcErrorOptions)
+}
+
+export function createNativeError(code : number, operation : string) : RtcError {
+  const hint = nativeErrorHint(code)
+  const suffix = hint.length > 0 ? `（${hint}）` : ''
+  return new RtcError(`${operation} failed, native code: ${code}${suffix}`, {
+    category: categorizeNativeError(code, operation),
+    code,
+    operation,
+    userMessage: hint.length > 0 ? hint : '音视频操作失败，请稍后重试'
+  } as RtcErrorOptions)
+}
+
+/** Promise 拒绝值统一转成 RtcError，避免 UI 需要理解平台异常类型。 */
+export function normalizeRtcError(error : Error) : RtcError {
+  if (error instanceof RtcError) return error
+  return new RtcError(error.message, {
+    category: RTC_ERROR_CATEGORY.NATIVE,
+    cause: error,
+    userMessage: '音视频操作失败，请稍后重试'
+  } as RtcErrorOptions)
+}

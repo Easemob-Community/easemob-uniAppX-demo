@@ -1,0 +1,137 @@
+<template>
+  <native-view class="agora-video-view" @init="onViewInit"></native-view>
+</template>
+
+<script setup lang="uts">
+  import { AgoraVideoView } from '@/uni_modules/em-agora-rtc-uts-x'
+
+  const props = defineProps<{
+    uid ?: number
+    renderMode ?: string
+    renderType ?: string
+    cornerRadius ?: number
+  }>()
+
+  const emit = defineEmits<{
+    (e : 'bind-error', detail : UTSJSONObject) : void
+  }>()
+
+  let videoView : AgoraVideoView | null = null
+  let hasPendingBind = false
+  let pendingBindUid = 0
+  let explicitlyUnbound = false
+
+  function uidValue() : number {
+    return props.uid == null ? 0 : props.uid!
+  }
+
+  function renderModeValue() : string {
+    return props.renderMode == null ? 'hidden' : props.renderMode!
+  }
+
+  function renderTypeValue() : string {
+    return props.renderType == null ? 'texture' : props.renderType!
+  }
+
+  function cornerRadiusValue() : number {
+    return props.cornerRadius == null ? 0 : props.cornerRadius!
+  }
+
+  function reportBindError(result : number, uid : number, operation : string) {
+    if (result == 0) return
+    const detail = {
+      code: result,
+      uid: uid,
+      operation: operation
+    } as UTSJSONObject
+    emit('bind-error', detail)
+  }
+
+  /** 绑定画面：uid=0 本地预览，uid>0 远端用户；native-view 尚未 init 时排队等待重放。 */
+  function bindVideo(uid : number) : number {
+    if (uid < 0 || uid > 2147483647 || uid % 1 != 0) {
+      reportBindError(-2, uid, 'bindVideo')
+      return -2
+    }
+    explicitlyUnbound = false
+    const target = videoView
+    if (target == null) {
+      hasPendingBind = true
+      pendingBindUid = uid
+      return 0
+    }
+    hasPendingBind = false
+    const result = target!.bindVideo(uid, renderModeValue())
+    reportBindError(result, uid, 'bindVideo')
+    return result
+  }
+
+  /** 解绑当前画面，并取消尚未执行的排队绑定。 */
+  function unbindVideo() : number {
+    hasPendingBind = false
+    explicitlyUnbound = true
+    const target = videoView
+    if (target == null) return 0
+    const uid = target!.getBoundUid()
+    const result = target!.unbindVideo()
+    reportBindError(result, uid, 'unbindVideo')
+    return result
+  }
+
+  /** 小窗拖动整体位移，单位与 nvue 版本一致（逻辑 px）。 */
+  function setDragTranslation(dx : number, dy : number) {
+    const target = videoView
+    if (target == null) return
+    target!.setDragTranslation(dx, dy)
+  }
+
+  function clearDragTranslation() {
+    const target = videoView
+    if (target == null) return
+    target!.clearDragTranslation()
+  }
+
+  function onViewInit(e : UniNativeViewInitEvent) {
+    // native-view 重建时先释放旧实例，避免重复绑定导致 Canvas 残留。
+    const previous = videoView
+    if (previous != null) previous!.destroy()
+    videoView = new AgoraVideoView(e.detail.element, renderTypeValue(), cornerRadiusValue())
+    if (hasPendingBind) {
+      const uid = pendingBindUid
+      hasPendingBind = false
+      bindVideo(uid)
+      return
+    }
+    const uid = uidValue()
+    if (!explicitlyUnbound && uid > 0) {
+      bindVideo(uid)
+    }
+  }
+
+  watchEffect(() => {
+    const radius = cornerRadiusValue()
+    const target = videoView
+    if (target != null) target!.setCornerRadius(radius)
+  })
+
+  onUnmounted(() => {
+    const target = videoView
+    if (target != null) target!.destroy()
+    videoView = null
+  })
+
+  defineExpose({
+    bindVideo,
+    unbindVideo,
+    setDragTranslation,
+    clearDragTranslation
+  })
+</script>
+
+<style>
+  /* native-view 不支持 background/border 渲染样式，底色由原生视图自身设置。 */
+  .agora-video-view {
+    width: 100%;
+    height: 100%;
+  }
+</style>
