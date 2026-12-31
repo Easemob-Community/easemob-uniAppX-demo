@@ -1,0 +1,83 @@
+<template>
+	<!-- Android Vapor 返回首页时，动态创建的 fixed 根节点可能收到 shown 却未挂入视图树。根节点常驻，隐藏时尺寸归零并卸载视频。 -->
+	<view class="floating" :class="{ 'floating-light': state.card && state.card.theme && state.card.theme.appearance === 'light' }" :style="state.card ? state.style : hiddenStyle">
+		<template v-if="state.card">
+			<view v-if="state.card.mode === 'incoming-banner'" class="banner" @click.stop="ui.click('restore')">
+				<view class="avatar">
+					<image v-if="state.card.avatar && !state.avatarFailed" class="photo" :src="state.card.avatar"
+						mode="aspectFill" @error="state.avatarFailed = true" />
+					<agora-call-icon v-else name="user" :size="28" />
+				</view>
+				<view class="copy">
+					<text class="title" :style="state.card.theme ? { color: state.card.theme.textColor } : {}" :lines="1">{{ state.card.title }}</text>
+					<text class="hint" :style="state.card.theme ? { color: state.card.theme.mutedTextColor } : {}" :lines="2">{{ state.card.busy ? (state.card.busy === 'accept' ? state.card.labels.connecting : state.card.labels.declining) : state.card.subtitle }}</text>
+				</view>
+				<view class="button red" :accessibility-label="state.card.labels.decline" @click.stop="ui.click('refuse')">
+					<agora-call-icon name="hangup" :size="26" />
+				</view>
+				<view class="button green" :accessibility-label="state.card.labels.accept" @click.stop="ui.click('accept')">
+					<agora-call-icon name="accept" :size="25" />
+				</view>
+			</view>
+			<view v-else class="mini">
+				<!-- 占位层在画布下方，延迟的原生错误也不能遮住已渲染的视频。 -->
+				<view v-if="state.card.video && (!state.card.uid || state.failed)" class="portrait">
+					<image v-if="state.card.avatar && !state.avatarFailed" class="photo" mode="aspectFill"
+						:src="state.card.avatar" @error="state.avatarFailed = true" />
+					<agora-call-icon v-else name="user" :size="30" />
+				</view>
+				<agora-video-view v-if="state.card.video && state.card.uid" ref="video" class="film"
+					:uid="0" renderMode="hidden" renderType="texture" :cornerRadius="16"
+					@bind-error="ui.bindError($event)" />
+				<view v-if="!state.card.video" class="phone">
+					<agora-call-icon :name="state.card.group ? 'user-plus' : 'accept'" :size="22" />
+				</view>
+				<view class="details">
+					<text v-if="state.card.group" class="count">{{ state.card.labels.count }}</text>
+					<agora-call-icon v-if="state.card.muted" name="microphone-off" :size="15" />
+					<agora-call-icon v-if="state.card.video" :name="state.card.camera ? 'video' : 'video-off'" :size="15" />
+				</view>
+				<text class="duration">{{ state.card.reconnecting ? state.card.labels.reconnecting : (state.duration || state.card.labels.shortConnecting) }}</text>
+				<view class="touch" :accessibility-label="state.card.labels.restore" @touchstart="ui.start($event)"
+					@touchmove.stop.prevent="ui.move($event)" @touchend="ui.end()" @touchcancel="ui.end()" @click.stop="ui.click('restore')" />
+			</view>
+		</template>
+	</view>
+</template>
+
+<script setup lang="ts">
+import { ref, reactive, watch, nextTick, onBeforeUnmount } from 'vue'
+import AgoraVideoView from '@/uni_modules/em-agora-rtc-uts-x/components/agora-video-view/agora-video-view.uvue'
+import AgoraCallIcon from '../agora-call-icon/agora-call-icon.uvue'
+import { overlayController, overlayState } from '../../src/ui/overlay.js'
+
+const props = defineProps<{ active: boolean }>()
+const video = ref<any>(null)
+const hiddenStyle = { width: '0px', height: '0px', top: '0px', left: '0px' }
+const state = reactive(overlayState())
+const ui = overlayController(state, () => video.value, nextTick)
+watch(() => props.active, value => ui.activate(value), { immediate: true })
+onBeforeUnmount(ui.dispose)
+</script>
+
+<style>
+.floating { background-color: #202634; border-radius: 16px; overflow: hidden; position: fixed; z-index: 9999; }
+.banner { flex: 1; flex-direction: row; align-items: center; padding-left: 12px; padding-right: 12px; }
+.avatar, .portrait, .phone, .button { align-items: center; justify-content: center; }
+.avatar, .portrait { background-color: #46536b; border-radius: 15px; width: 48px; height: 48px; overflow: hidden; }
+.photo { width: 48px; height: 48px; border-radius: 15px; }
+.copy { flex: 1; padding-left: 10px; }
+.title { color: #ffffff; font-size: 16px; font-weight: bold; text-overflow: ellipsis; white-space: nowrap; }
+.hint { color: #ccd4e3; font-size: 12px; margin-top: 4px; line-height: 15px; text-overflow: ellipsis; }
+.button { width: 44px; height: 44px; border-radius: 22px; margin-left: 8px; }
+.red { background-color: #e94453; }
+.green, .phone { background-color: #13ad71; }
+.mini { flex: 1; align-items: center; justify-content: center; }
+.film { position: absolute; top: 0; left: 0; width: 100px; height: 140px; }
+.phone { width: 32px; height: 32px; border-radius: 16px; margin-bottom: 16px; }
+.details { position: absolute; top: 3px; right: 4px; flex-direction: row; background-color: rgba(20,25,36,0.68); border-radius: 6px; }
+.count { color: #ffffff; font-size: 11px; padding-left: 3px; padding-right: 3px; }
+.duration { position: absolute; bottom: 0; left: 0; right: 0; background-color: rgba(20,25,36,0.78); color: #ffffff; font-size: 13px; text-align: center; line-height: 24px; }
+.touch { position: absolute; top: 0; bottom: 0; left: 0; right: 0; }
+.floating-light { border-width: 1px; border-color: #d7dfec; }
+</style>

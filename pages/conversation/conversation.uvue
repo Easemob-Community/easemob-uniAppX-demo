@@ -5,10 +5,18 @@
 			:show-tabs="uikitFeatures.conversationTabs"
 			@select="onSelect"
 		/>
+		<!-- #ifdef APP-ANDROID || APP-IOS -->
+		<em-call-overlay :active="callOverlayActive" />
+		<!-- #endif -->
 	</view>
 </template>
 
-<script setup lang="ts">
+<script setup>
+	// #ifdef APP-ANDROID || APP-IOS
+	import EmCallOverlay from '@/uni_modules/em-callkit-app-x/components/em-call-overlay/em-call-overlay.uvue'
+	import { useCallOverlay } from '@/common/use-call-overlay'
+	const callOverlayActive = useCallOverlay()
+	// #endif
 	import { onShow } from '@dcloudio/uni-app'
 	import { watch } from 'vue'
 	import { conversationStore, EmKit, useLocale, useTabBarBadge, useThemeChrome } from '@/uni_modules/easemob-uikit-uni/libs'

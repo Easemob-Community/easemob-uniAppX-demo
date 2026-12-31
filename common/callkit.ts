@@ -4,15 +4,17 @@
 // #ifdef APP-ANDROID || APP-IOS
 import { CALL_TYPE, type CallKitEvent } from '@easemob-community/callkit-core-v5'
 import {
-	attachCallStageHost,
+	attachCallWindow,
 	CALL_STAGE_ACTION,
 	createUniappAppCallKit,
-	type CallStageAction,
 	type SDK5ChatClient,
 	type UniappAppCallKit,
 	type UserProfile
-} from '@/uni_modules/em-callkit-app-x'
+} from '@/uni_modules/em-callkit-app-x/index'
+import { RtcCallSession } from '@/uni_modules/em-agora-rtc-uts-x/rtc-call-session'
+import incomingRingtone from '@/uni_modules/em-callkit-app-x/static/ringtones/incoming.mp3'
 import {
+	getLocale,
 	avatarOf,
 	contactDisplayNameOf,
 	CONVERSATION_TYPE,
@@ -24,7 +26,8 @@ import {
 	groupMemberDisplayNameOf,
 	groupStore,
 	isRecording,
-	stopAudio
+	stopAudio,
+	useLocale
 } from '@/uni_modules/easemob-uikit-uni/libs'
 import { cancelRecord } from '@/uni_modules/easemob-uikit-uni/libs/platform'
 import { insertLocalCallRecord, sendCallRecord } from '@/common/call-record'
@@ -43,10 +46,8 @@ let attachedClient: SDK5ChatClient | null = null
 let attachedUserId = ''
 let activeGroupId = ''
 let currentUserProfile: { userId: string; nickname?: string; avatarURL?: string } | null = null
-let detachStage: (() => void) | null = null
+let callWindow: ReturnType<typeof attachCallWindow> | null = null
 let detachView: (() => void) | null = null
-let detachActionMonitor: (() => void) | null = null
-let onCallPage = false
 let lifecycleQueue: Promise<void> = Promise.resolve()
 
 const profileCache: Record<string, { nickname?: string; avatarURL?: string }> = {}
@@ -58,12 +59,6 @@ interface TrackedCallMeta {
 	calleeUserId: string
 	callerUserId: string
 	media: CallMediaKind
-	/** 是否有至少一名远端成员已接听或入房（主叫侧判定群呼/单聊是否接通） */
-	remoteConnected: boolean
-	remoteConnectedAt: number
-	/** 本机被叫是否已实际接听并进入通话（群呼被叫侧避免因其他成员接听而误判本机已接通） */
-	localJoined: boolean
-	localJoinedAt: number
 	/** 对齐通话页 UI 计时起点（RTC 远端成员实际入房 userJoined 时刻） */
 	rtcRemoteJoinedAt: number
 	inviteFailed: boolean
@@ -113,10 +108,6 @@ function getOrCreateTrackedCall(callId: string, isGroup: boolean): TrackedCallMe
 			calleeUserId: '',
 			callerUserId: '',
 			media: 'audio',
-			remoteConnected: false,
-			remoteConnectedAt: 0,
-			localJoined: false,
-			localJoinedAt: 0,
 			rtcRemoteJoinedAt: 0,
 			inviteFailed: false
 		}
@@ -186,13 +177,15 @@ async function detachCallKitInternal(): Promise<void> {
 		}
 	}
 
-	detachActionMonitor?.()
 	detachView?.()
-	detachStage?.()
-	detachActionMonitor = null
 	detachView = null
-	detachStage = null
-	onCallPage = false
+	const windowHost = callWindow
+	callWindow = null
+	try {
+		await windowHost?.dispose()
+	} catch (error) {
+		callLogger.warn('dispose call window failed:', error)
+	}
 	attachedClient = null
 	attachedUserId = ''
 	activeGroupId = ''
@@ -212,6 +205,12 @@ async function detachCallKitInternal(): Promise<void> {
 	}
 }
 // #endif
+
+export function syncCallLanguage(): void {
+	// #ifdef APP-ANDROID || APP-IOS
+	callWindow?.setLanguage(getLocale())
+	// #endif
+}
 
 export function isCallKitSupported(): boolean {
 	// #ifdef APP-ANDROID || APP-IOS
@@ -268,9 +267,9 @@ export async function ensureCallKitAttached(): Promise<void> {
 	// #ifdef APP-ANDROID || APP-IOS
 	await enqueueLifecycle(async () => {
 		const userId = EmKit.state.userId
-		if (userId === '') return
+		if (userId === '' || EmKit.state.kicked) return
 		const client = (await EmKit.getSDKClient()) as unknown as SDK5ChatClient
-		if (EmKit.state.userId !== userId) return
+		if (EmKit.state.userId !== userId || EmKit.state.kicked) return
 
 		if (callkit != null && attachedUserId === userId) {
 			if (attachedClient !== client) {
@@ -282,6 +281,7 @@ export async function ensureCallKitAttached(): Promise<void> {
 		}
 
 		await detachCallKitInternal()
+		if (EmKit.state.userId !== userId || EmKit.state.kicked) return
 
 		const initialResolved = resolveProfileFromStore(userId)
 		const profileObj: { userId: string; nickname?: string; avatarURL?: string } = {
@@ -319,7 +319,6 @@ export async function ensureCallKitAttached(): Promise<void> {
 					activeGroupId = payload.groupId
 				}
 				const callId = payload?.callId ?? ''
-
 				if (event.type === 'incomingCall' && payload?.callerUserId != null && payload.callerUserId !== '') {
 					releaseImAudioSession()
 					syncCurrentUserProfile()
@@ -375,25 +374,8 @@ export async function ensureCallKitAttached(): Promise<void> {
 						}
 						meta.media = mediaFromCallType(payload?.callType)
 					}
-				} else if (
-					event.type === 'singleCallAccepted' ||
-					event.type === 'singleCallStarted' ||
-					event.type === 'singleCallConnected'
-				) {
-					if (callId !== '') {
-						const meta = getOrCreateTrackedCall(callId, false)
-						const now = Date.now()
-						if (!meta.remoteConnected) {
-							meta.remoteConnected = true
-							meta.remoteConnectedAt = now
-						}
-						if (!meta.localJoined) {
-							meta.localJoined = true
-							meta.localJoinedAt = now
-						}
-					}
+				} else if (event.type === 'singleCallAccepted') {
 					if (
-						event.type === 'singleCallAccepted' &&
 						payload?.calleeUserId != null &&
 						payload.calleeUserId !== '' &&
 						payload.calleeInfo != null &&
@@ -406,38 +388,10 @@ export async function ensureCallKitAttached(): Promise<void> {
 						}
 						instance.callUi?.refreshProfiles?.()
 					}
-				} else if (
-					(event.type === 'shouldJoinRtc' && payload?.role === 'callee') ||
-					(event.type === 'groupCallStarted' && payload?.isCaller === false) ||
-					event.type === 'groupCallConnected'
-				) {
-					if (callId !== '') {
-						const isGroup =
-							event.type === 'groupCallStarted' ||
-							event.type === 'groupCallConnected' ||
-							payload?.callType === CALL_TYPE.VIDEO_MULTI ||
-							payload?.callType === CALL_TYPE.AUDIO_MULTI
-						const meta = getOrCreateTrackedCall(callId, isGroup)
-						if (!meta.localJoined) {
-							meta.localJoined = true
-							meta.localJoinedAt = Date.now()
-						}
-					}
 				} else if (event.type === 'participantJoined' || event.type === 'participantStateChanged') {
 					const remoteUserId = payload?.userId ?? ''
 					const selfId = EmKit.state.userId || attachedUserId
-					const joined =
-						event.type === 'participantJoined' ||
-						payload?.state === 'accepted' ||
-						payload?.state === 'joinedRtc'
 					if (remoteUserId !== '' && remoteUserId !== selfId) {
-						if (callId !== '' && joined) {
-							const meta = getOrCreateTrackedCall(callId, true)
-							if (!meta.remoteConnected) {
-								meta.remoteConnected = true
-								meta.remoteConnectedAt = Date.now()
-							}
-						}
 						if (profileCache[remoteUserId] == null) {
 							void primeCallUserProfiles([remoteUserId])
 						}
@@ -481,38 +435,10 @@ export async function ensureCallKitAttached(): Promise<void> {
 								markCallRecorded(callId)
 							}
 							const media = meta != null ? meta.media : mediaFromCallType(payload?.callType)
-							// callkit-core-v5 的 payload.duration 单位为毫秒（Date.now() - startTime）
-							const rawDurationMs = Math.max(0, Number(payload?.duration ?? 0))
-							const rawDurationSec = Math.floor(rawDurationMs / 1000)
-							const hasRtcJoined = (meta?.rtcRemoteJoinedAt ?? 0) > 0
-							const wasConnected = isGroup
-								? (isCaller
-										? meta?.remoteConnected === true || hasRtcJoined
-										: meta?.localJoined === true || hasRtcJoined)
-								: meta?.remoteConnected === true || meta?.localJoined === true || hasRtcJoined || rawDurationMs > 0
-							const fallbackConnectedAt = isCaller
-								? (meta?.remoteConnectedAt || meta?.localJoinedAt || 0)
-								: (meta?.localJoinedAt || meta?.remoteConnectedAt || 0)
-							let duration = 0
-							if (wasConnected) {
-								if (hasRtcJoined) {
-									// 优先对齐通话界面顶部计时器起点（远端实际进入 RTC 频道时刻）
-									duration = Math.max(1, Math.floor((Date.now() - meta!.rtcRemoteJoinedAt) / 1000))
-								} else if (isGroup) {
-									const elapsed = fallbackConnectedAt > 0
-										? Math.floor((Date.now() - fallbackConnectedAt) / 1000)
-										: rawDurationSec
-									duration = Math.max(1, elapsed)
-								} else {
-									const elapsed =
-										rawDurationSec > 0
-											? rawDurationSec
-											: fallbackConnectedAt > 0
-												? Math.floor((Date.now() - fallbackConnectedAt) / 1000)
-												: 1
-									duration = Math.max(1, elapsed)
-								}
-							}
+							// 信令接听不代表媒体已连接，时长从本机首次收到远端 RTC 入房回调开始。
+							const joinedAt = meta?.rtcRemoteJoinedAt ?? 0
+							const wasConnected = joinedAt > 0
+							const duration = wasConnected ? Math.max(1, Math.floor((Date.now() - joinedAt) / 1000)) : 0
 							const reason =
 								!wasConnected && rawReason === 'hangup'
 									? (isCaller ? 'cancel' : 'remoteCancel')
@@ -553,53 +479,119 @@ export async function ensureCallKitAttached(): Promise<void> {
 		})
 
 		const callUi = instance.callUi!
-		onCallPage = false
+		let navigationFailures = 0
+		let endingId = ''
+		let joiningId = ''
+		let endTimer: ReturnType<typeof setTimeout> | null = null
+		let joinTimer: ReturnType<typeof setTimeout> | null = null
+		const isCurrent = (id: string) => !!id && callkit === instance && instance.core.getCurrentCallId() === id
+		const notify = (key: string) => uni.showToast({ title: useLocale().t(key), icon: 'none' })
+		const clearTimers = () => {
+			if (endTimer) clearTimeout(endTimer)
+			if (joinTimer) clearTimeout(joinTimer)
+			endTimer = joinTimer = null
+			navigationFailures = 0
+			endingId = joiningId = ''
+		}
 
-		detachStage = attachCallStageHost({
-			callUi,
+		// 仅处理结束信令长时间无回执的情况，避免旧计时器影响下一通。
+		const watchEnd = (id: string) => {
+			if (!isCurrent(id) || endingId === id) return
+			endingId = id
+			if (endTimer) clearTimeout(endTimer)
+			endTimer = setTimeout(() => {
+				void enqueueLifecycle(async () => {
+					if (!isCurrent(id)) return
+					notify('demo.call.endTimeout')
+					await detachCallKitInternal()
+					if (EmKit.state.userId === userId && !EmKit.state.kicked) attachCallKitAfterLogin()
+				})
+			}, 8000)
+		}
+		const failCall = (id: string, key: string) => {
+			if (!isCurrent(id) || endingId === id) return
+			watchEnd(id)
+			notify(key)
+			uni.$emit(CALL_STAGE_ACTION, { type: 'back', callId: id })
+		}
+		// 窗口宿主独占 RTC。全屏恢复会重放媒体状态，计时只使用真实入房事件。
+		callWindow = attachCallWindow({
+			callUi: {
+				...callUi,
+				reportRtcEvent(report) {
+					const id = callUi.getView().callId
+					if (id && isCurrent(id)) {
+						if (report.type === 'rtcJoined' && id === joiningId && joinTimer) {
+							clearTimeout(joinTimer)
+							joinTimer = null
+						}
+						if (report.type === 'userJoined') {
+							const meta = trackedCalls.get(id)
+							if (meta && !meta.rtcRemoteJoinedAt) meta.rtcRemoteJoinedAt = Date.now()
+						}
+					}
+					return callUi.reportRtcEvent(report)
+				}
+			},
 			core: instance.core,
-			onClosed: () => {
-				onCallPage = false
+			callPageUrl: CALL_PAGE_URL,
+			language: getLocale(),
+			incomingCallMode: 'banner',
+			incomingRingtone,
+			miniWindow: {
+				enabled: true,
+				// Android 主动收起时引导授权，拒绝或原生能力不可用时回退页面小窗。
+				mode: 'native',
+				createSession: () => new RtcCallSession(),
+				draggable: true,
+				snapToEdge: true,
+				backToMinimize: true,
+				defaultPosition: 'top-right'
+			},
+			onNavigationFailed: (error, id) => {
+				callLogger.warn('navigate to call page failed:', error)
+				// 无浮层时插件会自动重试。已接通的通话保留小窗，允许再次点按恢复。
+				if (++navigationFailures >= 2 && !callUi.getView().shouldJoin) {
+					failCall(id, 'demo.call.openFailed')
+				} else if (isCurrent(id)) notify('demo.call.openFailed')
+			},
+			onAttempt: (action, id) => {
+				if (action !== 'accept') watchEnd(id)
+			},
+			onAcceptFailed: (id) => {
+				if (isCurrent(id) && endingId !== id && callUi.getView().ringing) {
+					notify('demo.call.acceptFailed')
+				}
+			},
+			onEndFailed: (id, error) => {
+				callLogger.warn('End signal failed:', error)
+				// Core 发送失败后仍会本地结束。仅在本轮任务结束后仍有界面可重试时解除超时保护。
+				setTimeout(() => {
+					if (!isCurrent(id) || endingId !== id || !callUi.getView().visible) return
+					if (endTimer) clearTimeout(endTimer)
+					endTimer = null
+					endingId = ''
+					notify('demo.call.endFailed')
+				}, 0)
 			},
 			logger: (message, data) => {
 				callLogger.debug(message, data ?? '')
 			}
 		})
 
-		const onStageAction = (action: CallStageAction): void => {
-			if (action == null || action.type !== 'rtc-event') return
-			const cid = typeof action.callId === 'string' ? action.callId : ''
-			if (cid === '' || action.report?.type !== 'userJoined') return
-			const meta = trackedCalls.get(cid)
-			if (meta != null && meta.rtcRemoteJoinedAt === 0) {
-				const now = Date.now()
-				meta.rtcRemoteJoinedAt = now
-				if (!meta.remoteConnected) {
-					meta.remoteConnected = true
-					meta.remoteConnectedAt = now
-				}
-				if (!meta.localJoined) {
-					meta.localJoined = true
-					meta.localJoinedAt = now
-				}
+		const offView = callUi.onChange((view) => {
+			if (!view.visible) return clearTimers()
+			const id = view.callId
+			if (view.shouldJoin && id && isCurrent(id) && joiningId !== id) {
+				joiningId = id
+				if (joinTimer) clearTimeout(joinTimer)
+				joinTimer = setTimeout(() => failCall(id, 'demo.call.mediaFailed'), 20000)
 			}
-		}
-		uni.$on(CALL_STAGE_ACTION, onStageAction)
-		detachActionMonitor = () => {
-			uni.$off(CALL_STAGE_ACTION, onStageAction)
-		}
-
-		detachView = callUi.onChange((view) => {
-			if (!view.visible || onCallPage) return
-			onCallPage = true
-			uni.navigateTo({
-				url: CALL_PAGE_URL,
-				fail: (err) => {
-					onCallPage = false
-					callLogger.error('navigate to call page failed:', err)
-				}
-			})
 		})
+		detachView = () => {
+			offView()
+			clearTimers()
+		}
 
 		callkit = instance
 		attachedClient = client
@@ -607,6 +599,23 @@ export async function ensureCallKitAttached(): Promise<void> {
 		callLogger.info('attached to existing ChatClient:', userId)
 	})
 	void primeCallUserProfiles([EmKit.state.userId])
+	// #endif
+}
+
+/** IM 会话独立于通话能力。主动拨号仍通过 ensureCallKitAttached 重试并向调用方报告失败。 */
+export function attachCallKitAfterLogin(): void {
+	// #ifdef APP-ANDROID || APP-IOS
+	void ensureCallKitAttached().catch((error) => {
+		callLogger.warn('CallKit unavailable after IM login:', error)
+	})
+	// #endif
+}
+
+export function retryCallKitIfNeeded(): void {
+	// #ifdef APP-ANDROID || APP-IOS
+	if (!callkit && EmKit.state.userId && !EmKit.state.kicked && EmKit.state.status === 'online') {
+		attachCallKitAfterLogin()
+	}
 	// #endif
 }
 

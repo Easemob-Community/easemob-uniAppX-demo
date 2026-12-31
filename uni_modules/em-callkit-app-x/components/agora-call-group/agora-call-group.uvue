@@ -1,13 +1,16 @@
 <template>
 	<view class="group-call" :style="rootStyle">
-		<!-- 顶部栏：右侧为人数角标；收起、邀请等业务动作请用 header 插槽接入 -->
+		<!-- 顶部栏：右侧保留人数角标及业务操作插槽 -->
 		<view v-if="showHeader" class="top-bar" :style="headerContainerStyle">
 			<slot name="header" :title="title || defaultTitle" :state="callState">
-				<text v-if="title" class="top-title" :style="mutedTextStyle">{{ title }}</text>
-				<view v-if="joined" class="member-badge">
-					<text class="member-badge-text">{{ memberCount }}</text>
-				</view>
+				<text v-if="title" class="top-title" :class="{ 'top-title-joined': joined }" :style="mutedTextStyle">{{ title }}</text>
+				<slot v-if="joined && memberCount > 0" name="member-count" :key="'members-' + memberCount" :count="memberCount">
+					<view class="member-badge">
+						<text class="member-badge-text">{{ formatMessage(m.count, memberCount) }}</text>
+					</view>
+				</slot>
 			</slot>
+			<slot v-if="joined && isVideo" name="header-extra" />
 		</view>
 
 		<!-- 状态提示只在入房、等待、重连和错误时出现 -->
@@ -22,15 +25,14 @@
 				<text class="group-status-text" :style="statusTextStyle">{{ statusText }}</text>
 			</slot>
 			<slot v-else-if="joined && remoteUids.length === 0" name="empty" :state="callState">
-				<text class="group-status-text" :style="statusTextStyle">等待其他成员加入</text>
+				<text class="group-status-text" :style="statusTextStyle">{{ m.waitGroup }}</text>
 			</slot>
 			<slot v-else name="status" :state="callState" :status-text="statusText">
 				<text class="group-status-text" :style="statusTextStyle">{{ statusText }}</text>
 			</slot>
-			<text v-if="hiddenRemoteCount > 0" class="group-hidden" :style="mutedTextStyle">另有
-				{{ hiddenRemoteCount }} 人未显示</text>
+			<text v-if="hiddenRemoteCount > 0" class="group-hidden" :style="mutedTextStyle">{{ formatMessage(m.more, hiddenRemoteCount) }}</text>
 			<view v-if="canJoin && (!autoJoin || lastError)" class="group-join" :style="accentStyle" @click="startJoin">
-				<text class="group-control-text" :style="textStyle">{{ lastError ? '重试' : '加入通话' }}</text></view>
+				<text class="group-control-text" :style="{ color: '#ffffff' }">{{ lastError ? m.retry : m.join }}</text></view>
 		</view>
 
 		<scroll-view ref="gridScroll" class="grid-scroll" scroll-y>
@@ -50,16 +52,16 @@
 							:style="[tilePlaceholderBoxStyle(0), placeholderStyle]">
 							<slot name="local-placeholder" :uid="localUid" :muted="videoMuted">
 								<view class="card-avatar" :style="tileAvatarStyle(0)">
-									<text class="card-avatar-text" :style="tileAvatarTextStyle(0)">我</text>
+									<text class="card-avatar-text" :style="tileAvatarTextStyle(0)">{{ m.me }}</text>
 								</view>
 								<text v-if="isVideo && videoMuted && overlayMetrics.cameraHint" class="placeholder-label"
-									:style="[mutedTextStyle, overlayMetrics.hintStyle]">{{ overlayMetrics.cameraHint }}</text>
+									:style="[mutedTextStyle, overlayMetrics.hintStyle]">{{ overlayMetrics.compact ? m.cameraShort : m.cameraOff }}</text>
 							</slot>
 						</view>
 						<view v-if="audioMuted" class="card-mute" :style="overlayMetrics.muteStyle">
 							<agora-call-icon name="microphone-off" :size="overlayMetrics.compact ? 10 : 14" />
 						</view>
-						<text class="card-label" :style="tileLabelStyle(0)">我</text>
+						<text class="card-label" :style="tileLabelStyle(0)">{{ m.me }}</text>
 						<slot name="local-overlay" :uid="localUid" :audio-muted="audioMuted" :video-muted="videoMuted" />
 					</view>
 
@@ -81,7 +83,7 @@
 									<text v-else class="card-avatar-text" :style="tileAvatarTextStyle(remoteUid)">{{ remoteInitial(remoteUid) }}</text>
 								</view>
 								<text v-if="isVideo && overlayMetrics.cameraHint" class="placeholder-label"
-									:style="[mutedTextStyle, overlayMetrics.hintStyle]">{{ overlayMetrics.cameraHint }}</text>
+									:style="[mutedTextStyle, overlayMetrics.hintStyle]">{{ overlayMetrics.compact ? m.cameraShort : m.cameraOff }}</text>
 							</slot>
 						</view>
 						<view v-if="isRemoteAudioMuted(remoteUid)" class="card-mute" :style="overlayMetrics.muteStyle">
@@ -123,24 +125,24 @@
 							<slot name="audio-icon" :muted="audioMuted"><agora-call-icon
 									:name="audioMuted ? 'microphone-off' : 'microphone'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">麦克风</text>
-						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? '已关闭' : '已开启' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.mic }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? m.off : m.on }}</text>
 					</view>
 					<view class="control-item" :style="controlItemStyle">
 						<view class="control-button" :style="videoMuted ? controlOffStyle : controlStyle" @click="toggleVideo">
 							<slot name="video-icon" :muted="videoMuted"><agora-call-icon
 									:name="videoMuted ? 'video-off' : 'video'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">摄像头</text>
-						<text class="control-state" :style="mutedTextStyle">{{ videoMuted ? '已关闭' : '已开启' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.camera }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ videoMuted ? m.off : m.on }}</text>
 					</view>
 					<view class="control-item" :style="controlItemStyle">
 						<view class="control-button" :style="speakerphoneEnabled ? controlStyle : controlOffStyle" @click="toggleSpeaker">
 							<slot name="speaker-icon" :enabled="speakerphoneEnabled"><agora-call-icon
 									:name="speakerphoneEnabled ? 'speaker' : 'earpiece'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">扬声器</text>
-						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? '已开启' : '已关闭' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.speaker }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? m.on : m.off }}</text>
 					</view>
 				</view>
 				<!-- 操作行：挂断居中；视频右侧为翻转摄像头，语音左右为麦克风/扬声器 -->
@@ -151,30 +153,30 @@
 							<slot name="audio-icon" :muted="audioMuted"><agora-call-icon
 									:name="audioMuted ? 'microphone-off' : 'microphone'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">麦克风</text>
-						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? '已关闭' : '已开启' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.mic }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? m.off : m.on }}</text>
 					</view>
 
 					<view class="control-item" :style="controlItemStyle">
 						<view class="hangup-button" :style="dangerStyle" @click="endCall">
 							<slot name="hangup-icon"><agora-call-icon name="hangup" :size="34" /></slot>
 						</view>
-						<text class="hangup-label" :style="textStyle">挂断</text>
+						<text class="hangup-label" :style="textStyle">{{ m.hangup }}</text>
 					</view>
 
 					<view v-if="isVideo" class="control-item" :style="controlItemStyle">
 						<view class="control-button" :style="controlStyle" @click="flipCamera">
 							<slot name="camera-icon"><agora-call-icon name="camera-switch" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">翻转摄像头</text>
+						<text class="control-label" :style="textStyle">{{ m.flip }}</text>
 					</view>
 					<view v-else class="control-item" :style="controlItemStyle">
 						<view class="control-button" :style="speakerphoneEnabled ? controlStyle : controlOffStyle" @click="toggleSpeaker">
 							<slot name="speaker-icon" :enabled="speakerphoneEnabled"><agora-call-icon
 									:name="speakerphoneEnabled ? 'speaker' : 'earpiece'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">扬声器</text>
-						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? '已开启' : '已关闭' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.speaker }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? m.on : m.off }}</text>
 					</view>
 				</view>
 			</slot>
@@ -186,7 +188,7 @@
 
 <script setup lang="ts">
 	import { groupGridLayout, createGroupMeasurements, stageStyle, STAGE_PADDING, CARD_GAP } from '../../src/ui/groupGridLayout'
-	import { ref, computed, watch, nextTick, onMounted, getCurrentInstance } from 'vue'
+	import { ref, computed, inject, watch, nextTick, onMounted, getCurrentInstance } from 'vue'
 	import { useCallUi } from '../../composables/useCallUi'
 	import AgoraCallIcon from '../agora-call-icon/agora-call-icon.uvue'
 	import AgoraVideoView from '@/uni_modules/em-agora-rtc-uts-x/components/agora-video-view/agora-video-view.uvue'
@@ -270,7 +272,7 @@
 	const {
 		session, callState, disposed, localUid,
 		audioMuted, videoMuted, speakerphoneEnabled,
-		reconnecting, statusText, lastError, windowWidth, windowHeight,
+		reconnecting, m, formatMessage, statusText, lastError, windowWidth, windowHeight,
 		safeAreaTop, safeAreaBottom, isVideo, joined, joining, canJoin,
 		isPermissionError, rootStyle, headerStyle, textStyle, mutedTextStyle,
 		statusTextStyle, errorTextStyle, placeholderStyle, controlStyle,
@@ -308,14 +310,16 @@
 		return Array.isArray(value) ? value[0] : value
 	}
 
-	const defaultTitle = computed(() => isVideo.value ? '多人音视频通话' : '多人语音通话')
+	const defaultTitle = computed(() => isVideo.value ? m.value.groupVideo : m.value.groupVoice)
 	const headerHeight = computed(() => safeAreaTop.value + 52)
 	const headerContainerStyle = computed(() => ({
 		...headerStyle.value,
 		paddingTop: safeAreaTop.value + 'px',
 		height: headerHeight.value + 'px'
 	}))
-	const memberCount = computed(() => remoteUids.value.length + 1)
+	// 恢复全屏时远端事件逐个回放，人数与小窗共用宿主的完整入房快照。
+	const windowInfo = inject<() => { count?: number } | undefined>('windowInfo', () => undefined)
+	const memberCount = computed(() => windowInfo()?.count ?? (localUid.value > 0 ? remoteUids.value.length + 1 : 0))
 	const showStatus = computed(() => {
 		if (isPermissionError.value || lastError.value) return true
 		if (joining.value || reconnecting.value) return true
@@ -464,7 +468,7 @@
 		}
 	})
 	const cardLabelStyle = computed(() => ({
-		color: props.theme.textColor || '#ffffff'
+		color: props.theme.cardLabelColor || '#ffffff'
 	}))
 	const flowLabelStyle = computed(() => {
 		if (gridLayout.value?.metrics.compact) {
@@ -668,7 +672,7 @@
 		return name ? name.slice(0, 1) : '?'
 	}
 	function pendingHint(participant: any) {
-		return participant && participant.state === 'accepted' ? '正在加入' : '等待接听'
+		return participant && participant.state === 'accepted' ? m.value.joining : m.value.waiting
 	}
 	function isExpandedUid(uid: number) {
 		return expanded.value && Number(expandedUid.value) === Number(uid)
@@ -794,6 +798,7 @@
 			return
 		}
 		expandedUid.value = target
+		session.select?.(target)
 		if (target !== 0) {
 			emit('remote-user-click', { uid: target })
 		}
@@ -802,6 +807,7 @@
 	/** 点击主窗口：收回网格，恢复自适应宫格排列。 */
 	function collapseMain() {
 		if (!expanded.value) return
+		session.select?.(-1)
 		expandedUid.value = null
 	}
 	const gridScroll = ref<any>(null)
@@ -841,6 +847,7 @@
 		hiddenRemoteCount, canJoin, () => props.autoJoin, lastError], scheduleGridMeasure)
 
 	function onCallJoined() {
+		if (session.selected === 0) expandedUid.value = 0
 		bindVideoWindows()
 	}
 	function onCallLeft() {
@@ -856,7 +863,9 @@
 	}
 	function onRemoteUserJoined(data: any) {
 		const uid = Number(data.uid)
+		if (!Number.isInteger(uid) || uid <= 0 || uid === localUid.value) return
 		if (!remoteUids.value.includes(uid)) remoteUids.value.push(uid)
+		if (session.selected === uid) expandedUid.value = uid
 		remoteVideoOffUids.value = remoteVideoOffUids.value.filter((item) => item !== uid)
 		remoteAudioMutedUids.value = remoteAudioMutedUids.value.filter((item) => item !== uid)
 		// 展开的远端被 maxRemoteUsers 挤出展示列表时收回网格。
@@ -985,7 +994,7 @@
 		padding-right: 16px;
 		flex-direction: row;
 		align-items: center;
-		/* 默认内容只有右侧人数角标，标题用绝对定位居中；header 插槽可整体替换。 */
+		/* 标题居中，人数及附加操作靠右。 */
 		justify-content: flex-end;
 	}
 
@@ -997,21 +1006,25 @@
 		font-size: 15px;
 	}
 
+	.top-title-joined {
+		left: 100px;
+		right: 100px;
+	}
+
 	.member-badge {
-		height: 20px;
-		padding-left: 10px;
-		padding-right: 10px;
-		border-radius: 10px;
-		background-color: rgba(20, 22, 28, 0.92);
-		border-width: 1px;
-		border-color: rgba(255, 255, 255, 0.55);
+		height: 36px;
+		padding-left: 12px;
+		padding-right: 12px;
+		border-radius: 18px;
+		background-color: rgba(48, 51, 60, 0.85);
 		align-items: center;
 		justify-content: center;
 	}
 
 	.member-badge-text {
 		color: #ffffff;
-		font-size: 11px;
+		font-size: 14px;
+		font-weight: 500;
 	}
 
 	.group-status {

@@ -1,0 +1,6 @@
+// #ifdef APP-ANDROID
+export { sendMiniWindow, setMiniWindowListener } from './app-android/index.uts'
+// #endif
+// #ifdef APP-IOS
+export { sendMiniWindow, setMiniWindowListener } from './app-ios/index.uts'
+// #endif

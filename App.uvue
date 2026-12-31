@@ -1,4 +1,4 @@
-<script setup lang="ts">
+<script setup>
 	import { initTheme, syncTabBarBadges, useLocale, createLogger } from '@/uni_modules/easemob-uikit-uni/libs'
 	import { EmKit } from '@/uni_modules/easemob-uikit-uni/libs'
 	import { syncTabBarLocale } from '@/common/locale/index'
@@ -9,13 +9,19 @@
 	// #endif
 	// #ifdef APP-ANDROID || APP-IOS
 	import { watch } from 'vue'
-	import { detachCallKit } from '@/common/callkit'
+	import { detachCallKit, retryCallKitIfNeeded } from '@/common/callkit'
 	// #endif
 
 	const { t } = useLocale()
 	const appLogger = createLogger('app')
 
 	// #ifdef APP-ANDROID || APP-IOS
+	watch(() => EmKit.state.status, (status, previous) => {
+		if (status === 'online' && previous === 'reconnecting') retryCallKitIfNeeded()
+	})
+	watch(() => EmKit.state.networkOnline, (online) => {
+		if (online) retryCallKitIfNeeded()
+	})
 	watch(
 		() => EmKit.state.kicked,
 		(kicked) => {
@@ -52,6 +58,10 @@
 	})
 
 	onAppShow(() => {
+		// #ifdef APP-ANDROID || APP-IOS
+		if (typeof (uni as any).onAppShow !== 'function') uni.$emit('em-callkit:app-show')
+		retryCallKitIfNeeded()
+		// #endif
 		// App 回前台补一次角标快照（tab 页内的响应式 watch 覆盖运行期更新）
 		if (EmKit.state.userId !== '') {
 			syncTabBarBadges()
@@ -60,6 +70,9 @@
 	})
 
 	onAppHide(() => {
+		// #ifdef APP-ANDROID || APP-IOS
+		if (typeof (uni as any).onAppHide !== 'function') uni.$emit('em-callkit:app-hide')
+		// #endif
 		appLogger.info('App Hide')
 	})
 

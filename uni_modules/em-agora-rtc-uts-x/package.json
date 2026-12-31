@@ -2,7 +2,7 @@
   "id": "em-agora-rtc-uts-x",
   "name": "em-agora-rtc-uts-x",
   "displayName": "环信 Agora RTC（uni-app x）",
-  "version": "1.1.1",
+  "version": "1.1.3",
   "description": "环信 Agora RTC 4.x UTS 插件，支持 uni-app x 标准模式与蒸汽模式",
   "license": "MIT",
   "author": "Easemob",
@@ -30,11 +30,11 @@
           "app": {
             "android": {
               "minVersion": "21",
-              "extVersion": "1.1.1"
+              "extVersion": "1.1.3"
             },
             "ios": {
               "minVersion": "16",
-              "extVersion": "1.1.1"
+              "extVersion": "1.1.3"
             },
             "harmony": "x"
           },
@@ -49,8 +49,8 @@
         }
       },
       "cloud": {
-        "aliyun": "x",
         "tcb": "x",
+        "aliyun": "x",
         "alipay": "x"
       }
     }

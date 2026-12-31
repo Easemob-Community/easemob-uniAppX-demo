@@ -22,7 +22,7 @@ import {
   AgoraVideoOutputOrientationMode,
   AgoraVideoMirrorMode,
   AgoraVideoBitrateStandard
-} from 'AgoraRtcKit'
+} from 'AgoraRtcKit' assert { type: 'implementationOnly' }
 import { NSObject, Thread } from 'Foundation'
 import { DispatchQueue } from 'Dispatch'
 import { CGSize } from 'CoreGraphics'
@@ -35,7 +35,6 @@ const INVALID_ARGUMENT = -2
 const ENGINE_NOT_CREATED = -1001
 const ENGINE_APP_ID_CHANGED = -1002
 
-let rtcEngine : AgoraRtcEngineKit | null = null
 let currentAppId = ''
 let eventCallback : RtcEventCallback | null = null
 
@@ -56,7 +55,12 @@ function emit(event : string, data : UTSJSONObject = {} as UTSJSONObject) {
   })
 }
 
+// 下游 UTS 插件只依赖 RTC 的公共接口，避免在 Swift 模块和 Objective-C 头文件中暴露 Agora 类型。
+@UTSiOS.keyword("fileprivate")
 class AgoraRtcEventHandler extends NSObject implements AgoraRtcEngineDelegate {
+  static engine : AgoraRtcEngineKit | null = null
+  static shared = new AgoraRtcEventHandler()
+
   constructor() {
     super()
   }
@@ -98,8 +102,6 @@ class AgoraRtcEventHandler extends NSObject implements AgoraRtcEngineDelegate {
     emit('error', { code: errorCode.rawValue } as UTSJSONObject)
   }
 }
-
-const rtcEventHandler = new AgoraRtcEventHandler()
 
 /** 只保留一个原生监听器，由 JS 层负责事件分发；RTC 事件需持续回调。 */
 @UTSJS.keepAlive
@@ -144,12 +146,12 @@ export function requestPermissions(options : PermissionOptions, callback : (gran
 export function createRtcEngine(appId : string) : number {
   const normalizedAppId = appId.trim()
   if (normalizedAppId.length == 0) return INVALID_ARGUMENT
-  if (rtcEngine != null) return currentAppId == normalizedAppId ? 0 : ENGINE_APP_ID_CHANGED
+  if (AgoraRtcEventHandler.engine != null) return currentAppId == normalizedAppId ? 0 : ENGINE_APP_ID_CHANGED
 
   const config = new AgoraRtcEngineConfig()
   config.appId = normalizedAppId
   config.channelProfile = AgoraChannelProfile.communication
-  rtcEngine = AgoraRtcEngineKit.sharedEngine(with = config, delegate = rtcEventHandler)
+  AgoraRtcEventHandler.engine = AgoraRtcEngineKit.sharedEngine(with = config, delegate = AgoraRtcEventHandler.shared)
   currentAppId = normalizedAppId
   emit('engineInitialized', { appId: normalizedAppId } as UTSJSONObject)
   return 0
@@ -157,7 +159,7 @@ export function createRtcEngine(appId : string) : number {
 
 export function destroyRtcEngine() {
   eventCallback = null
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine != null) {
     // 先退出频道再销毁，避免残留连接影响下一次入房。
     try {
@@ -166,13 +168,13 @@ export function destroyRtcEngine() {
       console.log(`[agora-rtc] leave before destroy: ${leaveError}`)
     }
   }
-  rtcEngine = null
+  AgoraRtcEventHandler.engine = null
   currentAppId = ''
   AgoraRtcEngineKit.destroy()
 }
 
 export function joinChannel(options : JoinChannelOptions) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   if (options.channelName.trim().length == 0) return INVALID_ARGUMENT
   if (options.uid < 0 || options.uid > 2147483647 || options.uid % 1 != 0) return INVALID_ARGUMENT
@@ -220,71 +222,71 @@ export function joinChannel(options : JoinChannelOptions) : number {
 }
 
 export function leaveChannel() : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.leaveChannel(null))
 }
 
 /** 预览场景不发 join，必须显式开启视频模块，否则 setupLocalVideo + startPreview 只有黑屏。 */
 export function enableVideo() : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.enableVideo())
 }
 
 export function startPreview() : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.startPreview())
 }
 
 export function stopPreview() : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.stopPreview())
 }
 
 export function enableLocalAudio(enabled : boolean) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.enableLocalAudio(enabled))
 }
 
 export function enableLocalVideo(enabled : boolean) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.enableLocalVideo(enabled))
 }
 
 /** 只停止发送本地音频，保留麦克风采集和音频会话；关闭麦克风请用 enableLocalAudio(false)。 */
 export function muteLocalAudioStream(muted : boolean) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.muteLocalAudioStream(muted))
 }
 
 /** 只停止发送本地视频，保留摄像头采集；关闭摄像头请用 enableLocalVideo(false)。 */
 export function muteLocalVideoStream(muted : boolean) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.muteLocalVideoStream(muted))
 }
 
 export function switchCamera() : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.switchCamera())
 }
 
 /** true 使用扬声器，false 使用听筒；连接外部音频设备时以系统最终路由为准。 */
 export function setEnableSpeakerphone(enabled : boolean) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   return Number.from(engine!.setEnableSpeakerphone(enabled))
 }
 
 export function setupVideoView(view : UIView, uid : number, renderMode : string) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return ENGINE_NOT_CREATED
   if (uid < 0 || uid > 2147483647 || uid % 1 != 0) return INVALID_ARGUMENT
 
@@ -297,7 +299,7 @@ export function setupVideoView(view : UIView, uid : number, renderMode : string)
 }
 
 export function clearVideoView(uid : number) : number {
-  const engine = rtcEngine
+  const engine = AgoraRtcEventHandler.engine
   if (engine == null) return 0
   if (uid < 0 || uid > 2147483647 || uid % 1 != 0) return INVALID_ARGUMENT
   if (uid == 0) return Number.from(engine!.setupLocalVideo(null))

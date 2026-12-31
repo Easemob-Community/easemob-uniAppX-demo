@@ -1,3 +1,4 @@
+import { loadGroupIds } from '../im/groupMembers'
 import { ChatClient } from 'easemob-websdk'
 import { ChatManager } from 'easemob-websdk/managers/chat'
 import { UserInfoManager } from 'easemob-websdk/managers/user-info'
@@ -5,7 +6,10 @@ import { GroupManager } from 'easemob-websdk/managers/group'
 import { CALL_TYPE, type CallKitCore, type CallKitEvent } from '@easemob-community/callkit-core-v5'
 import { createUniappAppCallKit } from '../core-adapter'
 import type { UniappAppCallKit } from '../core-adapter'
-import { attachCallStageHost } from '../ui/callStageHost'
+import type { CallLanguage } from '../ui/messages'
+import type { CallThemeMode } from '../ui/callTheme'
+import { attachCallWindow, type CallWindowOptions, type WindowMode } from './callWindow'
+import { type CallStageHostOptions } from '../ui/callStageHost'
 import type { CallUiBridge } from '../ui/callUiBridge'
 import type { SDK5IMAdapter } from '../im/SDK5IMConnectionAdapter'
 
@@ -16,7 +20,7 @@ export interface ImConnectionChangeEvent {
   reason?: string
 }
 
-export interface CreateCallKitHostOptions {
+export interface CreateCallKitHostOptions extends CallWindowOptions, Pick<CallStageHostOptions, 'onAttempt' | 'onAcceptFailed' | 'onEndFailed'> {
   appKey: string
   userId: string
   /** SDK 5.x 只支持 token 登录；密码登录需要服务端先换 token */
@@ -29,14 +33,7 @@ export interface CreateCallKitHostOptions {
    * 宿主无需再维护常量；仅在需要固定项目或 SDK 不支持该接口时配置。
    */
   defaultRtcAppId?: string
-  /** 通话页路径，默认 /pages/call/call */
-  callPageUrl?: string
-  /**
-   * 需要进通话页时的导航实现。不传则用 uni.navigateTo(url)。
-   * 传了之后「导航失败要复位标记」的责任交给调用方。
-   */
-  onNavigate?: (url: string) => void
-  /** 通话事件，可直接用来打日志或做业务埋点 */
+  /** 通话事件，日志仅记录事件类型，避免输出凭证 */
   onEvent?: (event: CallKitEvent) => void
   logger?: (message: string, data?: unknown) => void
 }
@@ -48,7 +45,7 @@ export interface CallKitHost {
   userId: string
   /** 单聊外呼（会自动预热对方昵称） */
   inviteCall(params: { calleeUserId: string; callType: CALL_TYPE }): Promise<void>
-  /** 群聊外呼；不传 participantIds 就自动拉全部群成员（排除自己），返回实际邀请人数 */
+  /** 群聊外呼；仅省略 participantIds 时自动拉全部群成员（排除自己），返回实际邀请人数 */
   inviteGroupCall(params: {
     groupId: string
     callType: CALL_TYPE
@@ -58,13 +55,19 @@ export interface CallKitHost {
   fetchGroupMemberIds(groupId: string): Promise<string[]>
   /** 预热昵称头像缓存；桥接层是同步查的，异步来源必须先调这个 */
   primeUserProfiles(userIds: string[]): Promise<void>
-  /** 通话页退场后调用，允许下一通再次导航 */
+  /** 正在响铃或已接通时请求收起全屏页 */
+  minimize(): boolean
+  restore(): void
+  getLanguage(): CallLanguage
+  setLanguage(language: CallLanguage): void
+  setThemeMode(mode: CallThemeMode): void
+  getThemeMode(): CallThemeMode
+  getWindowMode(): WindowMode
+  /** 兼容未启用悬浮窗的旧通话页 */
   markCallPageClosed(): void
   /** 断开监听、销毁 CallKit、登出 */
   dispose(): Promise<void>
 }
-
-const DEFAULT_CALL_PAGE = '/pages/call/call'
 
 /**
  * 宿主统一入口：从「建 IM 连接」到「通话页导航」一次做完。
@@ -194,39 +197,7 @@ export async function createCallKitHost(options: CreateCallKitHostOptions): Prom
     throw new Error('[createCallKitHost] callUi 未创建，请确认 rtcOwnership 为 component')
   }
 
-  let onCallPage = false
-
-  const offStageHost = attachCallStageHost({
-    callUi,
-    core: callkit.core,
-    onClosed: () => {
-      onCallPage = false
-    },
-    logger: options.logger
-  })
-
-  const navigate =
-    options.onNavigate ||
-    ((url: string) => {
-      uni.navigateTo({
-        url,
-        fail: () => {
-          // 导航失败必须复位，否则这一通之后再也进不了通话页
-          onCallPage = false
-        }
-      })
-    })
-
-  const offViewChange = callUi.onChange((view) => {
-    if (!view.visible || onCallPage) return
-    onCallPage = true
-    try {
-      navigate(options.callPageUrl || DEFAULT_CALL_PAGE)
-    } catch (error) {
-      onCallPage = false
-      log('导航到通话页失败', error)
-    }
-  })
+  const windows = attachCallWindow({ ...options, callUi, core: callkit.core })
 
   const primeUserProfiles = async (userIds: string[]): Promise<void> => {
     if (!userIds.length) return
@@ -250,31 +221,7 @@ export async function createCallKitHost(options: CreateCallKitHostOptions): Prom
       if (!disposed) callUi.refreshProfiles?.()
     })
 
-  const fetchGroupMemberIds = async (groupId: string): Promise<string[]> => {
-    const manager = client.groupManager
-    if (!manager || typeof manager.getGroup !== 'function') {
-      throw new Error('[createCallKitHost] 当前 SDK 未注册 GroupManager，无法读取群成员')
-    }
-    const group = manager.getGroup(groupId)
-    if (!group || typeof group.getMembers !== 'function') {
-      throw new Error(`[createCallKitHost] 群 ${groupId} 不存在或不可读`)
-    }
-    const ids: string[] = []
-    let cursor: string | undefined
-    // 游标翻页，上限 10 页（2000 人），防止异常数据把内存撑爆
-    for (let page = 0; page < 10; page += 1) {
-      const result: any = await group.getMembers(cursor ? { pageSize: 200, cursor } : { pageSize: 200 })
-      const items: any[] = (result && result.items) || []
-      items.forEach((item) => {
-        const id = item && item.user && item.user.userId
-        if (id) ids.push(String(id))
-      })
-      cursor = result && result.hasMore ? String(result.cursor || '') : ''
-      if (!cursor) break
-    }
-    const unique = Array.from(new Set(ids))
-    return unique.filter((id) => id !== options.userId)
-  }
+  const fetchGroupMemberIds = (groupId: string) => loadGroupIds(client, groupId, options.userId)
 
   const host: CallKitHost = {
     core: callkit.core,
@@ -290,13 +237,16 @@ export async function createCallKitHost(options: CreateCallKitHostOptions): Prom
 
     async inviteGroupCall(params) {
       if (disposed) throw new Error('[createCallKitHost] 实例已销毁')
-      if (!params.groupId) throw new Error('[createCallKitHost] 群 ID 不能为空')
-      const participantIds =
-        params.participantIds && params.participantIds.length
-          ? Array.from(new Set(params.participantIds))
-          : await fetchGroupMemberIds(params.groupId)
+      if (!params.groupId) throw new Error('[createCallKitHost] ' + windows.getMessages().groupRequired)
+      const requested = params.participantIds
+      if (requested !== undefined && (!Array.isArray(requested) || !requested.length)) {
+        throw new Error('[createCallKitHost] ' + windows.getMessages().selectMember)
+      }
+      const participantIds = requested === undefined
+        ? await fetchGroupMemberIds(params.groupId)
+        : Array.from(new Set(requested.filter(id => typeof id === 'string' && id.trim() && id !== options.userId)))
       if (!participantIds.length) {
-        throw new Error('[createCallKitHost] 群里没有其他成员，无法发起群通话')
+        throw new Error('[createCallKitHost] ' + windows.getMessages().noMembers)
       }
       await primeUserProfiles(participantIds)
       await callkit.core.inviteGroupCall({
@@ -310,15 +260,19 @@ export async function createCallKitHost(options: CreateCallKitHostOptions): Prom
     fetchGroupMemberIds,
     primeUserProfiles,
 
-    markCallPageClosed() {
-      onCallPage = false
-    },
+    minimize: windows.minimize,
+    restore: windows.restore,
+    getLanguage: windows.getLanguage,
+    setLanguage: windows.setLanguage,
+    setThemeMode: windows.setThemeMode,
+    getThemeMode: windows.getThemeMode,
+    getWindowMode: windows.getWindowMode,
+    markCallPageClosed: windows.markCallPageClosed,
 
     async dispose() {
       if (disposed) return
       disposed = true
-      offViewChange()
-      offStageHost()
+      await windows.dispose()
       // 先摘掉连接监听，避免主动登出触发的 onDisconnected 被当成异常断开提示
       try {
         client.removeEventHandler?.(imConnectionHandlerId)

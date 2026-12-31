@@ -37,6 +37,12 @@ export interface GroupRtcProfileView {
 }
 
 export interface CallViewProps {
+  /** 由窗口宿主下发的本地化文案与配色。 */
+  messages?: import('./messages').CallMessages
+  theme?: Record<string, string>
+  /** Host 跨页面操作失败回执，递增时释放对应按钮锁。 */
+  acceptResetId?: number
+  endResetId?: number
   /** 是否展示通话页（页面用 v-if 控制，保证组件挂载时 props 已就绪） */
   visible: boolean
   /** Stable call identity for native component reconstruction. */
@@ -44,7 +50,7 @@ export interface CallViewProps {
   appId: string
   channelName: string
   token: string
-  /** 本端数字 UID；0 表示尚未就绪（Core 会以 rtcUidMissing 中止，不会走到这里） */
+  /** 本端数字 UID；0 表示凭证未就绪，等待 shouldJoinRtc 更新 */
   uid: number
   mediaType: 'audio' | 'video'
   callDirection: 'outgoing' | 'incoming'
@@ -62,6 +68,8 @@ export interface CallViewProps {
   groupId: string
   /** 群名称（仅群聊且服务端下发时有值），界面优先显示它而不是"群聊通话" */
   groupName: string
+  groupAvatar?: string
+  callerId?: string
   remoteName: string
   remoteAvatar: string
   /** 群聊远端成员快照；用于渲染未入房占位，不包含本机 */
@@ -101,6 +109,7 @@ export interface CallUiBridgeOptions {
   resolveRtcAppId?: (channel: string) => Promise<string | undefined> | string | undefined
   /** 当前登录用户 ID，用于从群成员快照中排除本机 */
   localUserId?: string
+  resolveGroupAvatar?: (callId: string) => string | undefined
   /** 按 userId 查昵称头像（异步场景请自行预热缓存，桥接层保持同步） */
   resolveProfile?: (userId: string) => { nickname?: string; avatarURL?: string } | undefined
   /** component 模式通过 SDK5 补全 RTC UID 对应的 userId */
@@ -112,6 +121,8 @@ export interface CallUiBridgeOptions {
 
 export interface CallUiBridge {
   /** 返回快照副本，页面直接绑定；变更后通过 onChange 通知 */
+  loadGroupIds?(groupId: string): Promise<string[]>
+  loadInviteProfiles?(ids: string[]): Promise<import('../im/SDK5IMConnectionAdapter').UserProfile[]>
   getView(): CallViewProps
   onChange(listener: (view: CallViewProps) => void): () => void
   /** 由 Core 事件驱动；由 core-adapter 统一转发，业务不必手动调用 */
@@ -228,8 +239,10 @@ export function createCallUiBridge(options: CallUiBridgeOptions): CallUiBridge {
   }
   // 只覆盖 Core 同步发出事件的调用栈，不作为异步操作锁。
   const coreMediaEcho: Record<MediaKind, boolean> = { audio: false, video: false }
-  let rtcReportQueue: Promise<void> = Promise.resolve()
+  const rtcReportQueues = new Map<string, Promise<void>>()
+  const uidQueries = new Map<string, { promise: Promise<string | undefined>; cancel: () => void }>()
   const rtcUidToUserId = new Map<string, string>()
+  const departedUids = new Set<string>()
   const listeners = new Set<(view: CallViewProps) => void>()
   // resolveRtcAppId 的结果缓存：一次通话内可能被多次触发，成功一次后不再重复请求
   let resolvedRtcAppId = ''
@@ -391,42 +404,82 @@ export function createCallUiBridge(options: CallUiBridgeOptions): CallUiBridge {
     commitGroupParticipants(next)
   }
 
-  const reportRtcEvent = (report: RtcReport): Promise<void> => {
-    const epoch = generation
-    const task = rtcReportQueue.then(async () => {
-      if (disposed || epoch !== generation) return
-      const uid = report.payload?.uid
-      const hasUid = uid !== undefined && uid !== null
-      const uidKey = hasUid ? String(uid) : ''
-      let userId = report.payload?.userId || (hasUid ? rtcUidToUserId.get(uidKey) : undefined)
-
-      // 被叫端的等待列表不含主叫，即使只剩一位，也不能据此确认流的身份。
-      if (hasUid && !userId && options.resolveRtcUserId) {
-        const groupJoin = view.groupMode && (report.type === 'userJoined' || report.type === 'userPublished')
-        const attempts = groupJoin ? 2 : 1
-        for (let attempt = 0; attempt < attempts && !userId; attempt++) {
-          try {
-            userId = (await options.resolveRtcUserId(uid)) || undefined
-          } catch (error) {
-            log('解析 RTC UID 失败', { uid, error })
-          }
-          if (disposed || epoch !== generation) return
+  // 查询先并发启动，只有同一 UID 的事件提交需要排队。超时包含群聊的一次重试。
+  const lookupUid = (uid: string | number, retry: boolean): Promise<string | undefined> => {
+    const key = String(uid)
+    const shared = uidQueries.get(key)
+    if (shared) return shared.promise
+    const resolveUser = options.resolveRtcUserId!
+    let finish!: (value?: string) => void
+    const promise = new Promise<string | undefined>(resolve => { finish = resolve })
+    const cancel = () => finish()
+    const timer = setTimeout(() => {
+      log('解析 RTC UID 超时', { uid })
+      cancel()
+    }, 3000)
+    uidQueries.set(key, { promise, cancel })
+    void promise.then(() => {
+      clearTimeout(timer)
+      if (uidQueries.get(key)?.promise === promise) uidQueries.delete(key)
+    })
+    const query = async () => {
+      for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
+        if (uidQueries.get(key)?.promise !== promise) return
+        try {
+          const userId = await resolveUser(uid)
+          if (userId) return finish(userId)
+        } catch (error) {
+          if (uidQueries.get(key)?.promise !== promise) return
+          log('解析 RTC UID 失败', { uid, error })
         }
       }
-      if (hasUid && userId) {
-        rtcUidToUserId.set(uidKey, userId)
-        rememberRtcProfile(uid as number | string, userId)
-      }
+      finish()
+    }
+    void query()
+    return promise
+  }
 
+  const reportRtcEvent = (report: RtcReport): Promise<void> => {
+    if (disposed) return Promise.resolve()
+    const epoch = generation
+    const uid = report.payload?.uid
+    const hasUid = uid !== undefined && uid !== null
+    const key = hasUid ? String(uid) : ''
+    const groupJoin = view.groupMode && (report.type === 'userJoined' || report.type === 'userPublished')
+    const lookup = hasUid && !report.payload?.userId && !rtcUidToUserId.has(key) && options.resolveRtcUserId
+      ? lookupUid(uid, groupJoin)
+      : undefined
+    const previous = rtcReportQueues.get(key) || Promise.resolve()
+    const task = previous.then(async () => {
+      if (disposed || epoch !== generation) return
+      // iOS 可能在 userLeft 之后才上报音视频关闭，不能据此恢复已退房成员。
+      if (view.groupMode && hasUid) {
+        if (report.type === 'userLeft') departedUids.add(key)
+        else if (report.type === 'userJoined') departedUids.delete(key)
+        else if (departedUids.has(key)) return
+      }
+      const userId = report.payload?.userId || rtcUidToUserId.get(key) || (lookup && await lookup)
+      if (disposed || epoch !== generation) return
+      if (hasUid && userId) {
+        rtcUidToUserId.set(key, userId)
+        if (view.groupMode && report.type === 'userLeft') {
+          const profiles = { ...view.groupRtcProfiles }
+          delete profiles[key]
+          patch({ groupRtcProfiles: profiles })
+        } else {
+          rememberRtcProfile(uid, userId)
+        }
+      }
+      if (disposed || epoch !== generation) return
       core.reportRtcEvent({
         ...report,
-        payload: {
-          ...report.payload,
-          ...(userId ? { userId } : {})
-        }
+        payload: { ...report.payload, ...(userId ? { userId } : {}) }
       })
     })
-    rtcReportQueue = task.catch((error) => reportError(error, 'reportRtcEvent'))
+    const tail = task.catch(error => reportError(error, 'reportRtcEvent')).finally(() => {
+      if (rtcReportQueues.get(key) === tail) rtcReportQueues.delete(key)
+    })
+    rtcReportQueues.set(key, tail)
     return task
   }
 
@@ -560,8 +613,11 @@ export function createCallUiBridge(options: CallUiBridgeOptions): CallUiBridge {
   const invalidateMediaCommands = (): void => {
     generation += 1
     joiningComponent = null
-    rtcReportQueue = Promise.resolve()
+    rtcReportQueues.clear()
+    uidQueries.forEach(query => query.cancel())
+    uidQueries.clear()
     rtcUidToUserId.clear()
+    departedUids.clear()
     view.audioCommandId = 0
     view.videoCommandId = 0
     ;(['audio', 'video'] as MediaKind[]).forEach((kind) => {
@@ -590,6 +646,9 @@ export function createCallUiBridge(options: CallUiBridgeOptions): CallUiBridge {
 
   const handleEvent = (event: CallKitEvent): void => {
     if (disposed) return
+    const eventId = (event.payload as { callId?: string })?.callId
+    if (view.visible && view.callId && eventId && eventId !== view.callId &&
+        event.type !== 'incomingCall' && event.type !== 'singleCallInvited') return
     if (
       event.type === 'incomingCall' ||
       event.type === 'groupCallInit' ||
@@ -643,7 +702,9 @@ export function createCallUiBridge(options: CallUiBridgeOptions): CallUiBridge {
           shouldJoin: false,
           groupMode,
           groupId: p.groupId || '',
-          groupName: p.groupName || '',
+          groupName: p.groupName || (view.callId === p.callId ? view.groupName : '') || '',
+          groupAvatar: options.resolveGroupAvatar?.(p.callId) || '',
+          callerId: p.callerUserId,
           remoteName: p.callerInfo?.nickname || profile?.nickname || '',
           remoteAvatar: p.callerInfo?.avatarURL || profile?.avatarURL || '',
           groupWaiting: false,
@@ -652,8 +713,8 @@ export function createCallUiBridge(options: CallUiBridgeOptions): CallUiBridge {
           audioMuted: state.audioEnabled === false,
           videoMuted: state.videoEnabled === false
         })
-        // 服务端未下发 appId 时按需补齐，避免来电直接无声无画
-        if (!p.appId) applyResolvedRtcAppId(p.callId, p.channel)
+        // 空 token 表示 Core 将在入房时补取整套凭证，来电阶段不再重复请求。
+        if (p.token && !p.appId) applyResolvedRtcAppId(p.callId, p.channel)
         break
       }
 
@@ -971,6 +1032,7 @@ export function createCallUiBridge(options: CallUiBridgeOptions): CallUiBridge {
 
     dispose() {
       if (disposed) return
+      if (view.visible) patch({ visible: false, ringing: false, shouldJoin: false })
       disposed = true
       pendingJoin = false
       invalidateMediaCommands()

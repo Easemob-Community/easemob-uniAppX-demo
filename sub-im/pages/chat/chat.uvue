@@ -71,7 +71,13 @@
 		<demo-forward-sheet v-model:show="showForwardSheet" :message="forwardItem" />
 
 		<!-- #ifdef APP-ANDROID || APP-IOS -->
-		<EmActionSheet v-model:visible="showCallMenu" :actions="callActions" @select="onSelectCall" />
+		<!-- Android Vapor 收起媒体面板时，显式重置弹层关闭时的 top: 200%，避免菜单不可见。 -->
+		<EmActionSheet
+			v-model:visible="showCallMenu"
+			:actions="callActions"
+			:custom-style="showCallMenu ? 'top: 0px;' : ''"
+			@select="onSelectCall"
+		/>
 		<demo-group-call-sheet
 			v-if="isGroupChat"
 			v-model:show="showGroupCallSheet"
@@ -81,10 +87,18 @@
 			@confirm="onConfirmGroupCall"
 		/>
 		<!-- #endif -->
+		<!-- #ifdef APP-ANDROID || APP-IOS -->
+		<em-call-overlay :active="callOverlayActive" />
+		<!-- #endif -->
 	</view>
 </template>
 
-<script setup lang="ts">
+<script setup>
+	// #ifdef APP-ANDROID || APP-IOS
+	import EmCallOverlay from '@/uni_modules/em-callkit-app-x/components/em-call-overlay/em-call-overlay.uvue'
+	import { useCallOverlay } from '@/common/use-call-overlay'
+	const callOverlayActive = useCallOverlay()
+	// #endif
 	import { computed, ref } from 'vue'
 	import { onHide, onLoad, onShow, onUnload } from '@dcloudio/uni-app'
 	import {

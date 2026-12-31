@@ -1,5 +1,7 @@
 # 更新日志
 
+## 1.1.3 (2026-12-31)
+iOS 将 AgoraRtcKit 设为内部实现依赖，修复其他 UTS 插件引用 RTC 时找不到 AgoraRtcKit 模块的问题。公共通话 API 保持不变，升级后请重新制作 iOS 自定义基座或重新打包。
 ## 1.1.1 (2026-12-15)
 稳定性、内存管理与平台规范加固。
 
@@ -8,6 +10,7 @@
 - 改进 Android `<native-view>` 圆角裁剪：新增 `OnLayoutChangeListener` 在首次布局完成及宽高变化时自动重算圆角，支持圆角归零清理，并移除常驻轮询调试定时器。
 - 改进 `agora-video-view.uvue` 绑定时序：支持在 `<native-view>` `@init` 前排队 `bindVideo(uid)` 并在初始化后重放，`unbindVideo` 失败时上报真实已绑定 `uid`。
 - 修正 `utssdk/app-android/AndroidManifest.xml` 模块包名为 `uts.sdk.modules.emAgoraRtcUtsX`，并补齐 20 项 UTS 核心自动化回归测试。
+
 ## 1.1.0 (2026-12-01)
 补齐 uni-app x 工程能力，同时保留原生低层 API 的兼容性。
 

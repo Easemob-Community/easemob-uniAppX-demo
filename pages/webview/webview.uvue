@@ -1,8 +1,21 @@
 <template>
+	<!-- #ifdef APP-ANDROID || APP-IOS -->
+	<view class="webview">
+		<web-view class="webview" :src="url" :fullscreen="false"></web-view>
+		<em-call-overlay :active="callOverlayActive" />
+	</view>
+	<!-- #endif -->
+	<!-- #ifndef APP-ANDROID || APP-IOS -->
 	<web-view class="webview" :src="url"></web-view>
+	<!-- #endif -->
 </template>
 
-<script setup lang="ts">
+<script setup>
+	// #ifdef APP-ANDROID || APP-IOS
+	import EmCallOverlay from '@/uni_modules/em-callkit-app-x/components/em-call-overlay/em-call-overlay.uvue'
+	import { useCallOverlay } from '@/common/use-call-overlay'
+	const callOverlayActive = useCallOverlay()
+	// #endif
 	import { useLocale } from '@/uni_modules/easemob-uikit-uni/libs'
 
 	const url = ref('')

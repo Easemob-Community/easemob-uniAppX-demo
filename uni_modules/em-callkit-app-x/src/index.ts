@@ -33,3 +33,8 @@ export type {
   AgoraUidUser,
   AppMediaType
 } from './rtc/types'
+export { attachCallWindow, registerCallSurface } from './host/callWindow'
+export type { AgoraCallTheme } from './ui/ui'
+export type { CallLanguage, CallLanguagePacks, CallMessages } from './ui/messages'
+export type { CallThemeMode } from './ui/callTheme'
+export type { CallWindowOptions, WindowMode } from './host/callWindow'

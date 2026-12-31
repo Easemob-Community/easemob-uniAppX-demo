@@ -24,10 +24,18 @@
 			@update:show="submitDemoVisible = $event"
 			@confirm="onSubmitDemoConfirm"
 		/>
+		<!-- #ifdef APP-ANDROID || APP-IOS -->
+		<em-call-overlay :active="callOverlayActive" />
+		<!-- #endif -->
 	</view>
 </template>
 
-<script setup lang="ts">
+<script setup>
+	// #ifdef APP-ANDROID || APP-IOS
+	import EmCallOverlay from '@/uni_modules/em-callkit-app-x/components/em-call-overlay/em-call-overlay.uvue'
+	import { useCallOverlay } from '@/common/use-call-overlay'
+	const callOverlayActive = useCallOverlay()
+	// #endif
 	import { onBeforeUnmount, ref } from 'vue'
 	import { LOAD_MORE_STATE, SELECT_CONTACT_MODE, useLocale, useThemeChrome } from '@/uni_modules/easemob-uikit-uni/libs'
 	import type { EmSelectContactItem, LoadMoreStateValue } from '@/uni_modules/easemob-uikit-uni/libs'

@@ -7,7 +7,7 @@
 import { EmKit } from '@/uni_modules/easemob-uikit-uni/libs'
 import { clearLoginCredentials, getLoginCredentials, saveLoginCredentials } from './account-state'
 // #ifdef APP-ANDROID || APP-IOS
-import { detachCallKit, ensureCallKitAttached } from './callkit'
+import { detachCallKit, attachCallKitAfterLogin } from './callkit'
 // #endif
 
 let relogining = false
@@ -36,10 +36,10 @@ export function tokenExpiredHandler(): void {
 	if (relogining) return
 	relogining = true
 	EmKit.login({ userId: cred.userId, token: cred.token })
-		.then(async () => {
+		.then(() => {
 			saveLoginCredentials(cred.userId, cred.token)
 			// #ifdef APP-ANDROID || APP-IOS
-			await ensureCallKitAttached()
+			attachCallKitAfterLogin()
 			// #endif
 		})
 		.catch(() => {

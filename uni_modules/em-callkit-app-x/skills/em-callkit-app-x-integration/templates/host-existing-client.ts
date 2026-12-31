@@ -1,20 +1,20 @@
 /**
  * 模式 B 模板：宿主已有 easemob-websdk 5.x ChatClient 登录实例，复用现有 IM 连接挂载 CallKit
  *
- * 前置要求：宿主的 ChatClient.init 必须注册 ChatManager（以及可选的 UserInfoManager、GroupManager）
+ * 前置要求：宿主的 ChatClient.init 必须注册 ChatManager。群成员选择需要 GroupManager，资料预热需要 UserInfoManager。
  */
 import { CALL_TYPE, type CallKitEvent } from '@easemob-community/callkit-core-v5'
 import {
-  attachCallStageHost,
+  attachCallWindow, type CallWindowOptions, type CallThemeMode, type CallLanguage,
   createUniappAppCallKit,
   type SDK5ChatClient,
   type UniappAppCallKit,
   type UserProfile
-} from '@/uni_modules/em-callkit-app-x'
+} from '@/uni_modules/em-callkit-app-x/index'
 
 export { CALL_TYPE }
 
-export interface AttachExistingImOptions {
+export interface AttachExistingImOptions extends CallWindowOptions {
   /** 已完成 login 的 easemob-websdk 5.x ChatClient */
   client: SDK5ChatClient
   /** 当前登录用户信息 */
@@ -33,10 +33,16 @@ export interface AttachExistingImOptions {
 }
 
 let callkit: UniappAppCallKit | null = null
-let detachStage: (() => void) | null = null
-let detachView: (() => void) | null = null
-let onCallPage = false
+let windows: ReturnType<typeof attachCallWindow> | null = null
 const profileCache: Record<string, { nickname?: string; avatarURL?: string }> = {}
+
+export function setCallLanguage(language: CallLanguage): void {
+  windows?.setLanguage(language)
+}
+
+export function setCallThemeMode(mode: CallThemeMode): void {
+  windows?.setThemeMode(mode)
+}
 
 export function getCallKitInstance(): UniappAppCallKit | null {
   return callkit
@@ -127,26 +133,7 @@ export async function attachCallKitToClient(options: AttachExistingImOptions): P
   })
 
   const callUi = instance.callUi!
-  onCallPage = false
-
-  detachStage = attachCallStageHost({
-    callUi,
-    core: instance.core,
-    onClosed: () => {
-      onCallPage = false
-    }
-  })
-
-  detachView = callUi.onChange((view) => {
-    if (!view.visible || onCallPage) return
-    onCallPage = true
-    uni.navigateTo({
-      url: callPageUrl,
-      fail: () => {
-        onCallPage = false
-      }
-    })
-  })
+  windows = attachCallWindow({ ...options, callPageUrl, callUi, core: instance.core })
 
   callkit = instance
   return instance
@@ -172,12 +159,8 @@ export async function inviteGroupCall(params: {
 
 /** 宿主退出登录前调用（不会主动调用 client.logout，登出生命周期归宿主自己控制） */
 export async function detachCallKit(): Promise<void> {
-  detachView?.()
-  detachStage?.()
-  detachView = null
-  detachStage = null
-  onCallPage = false
-
+  await windows?.dispose()
+  windows = null
   const current = callkit
   callkit = null
   if (current) {
