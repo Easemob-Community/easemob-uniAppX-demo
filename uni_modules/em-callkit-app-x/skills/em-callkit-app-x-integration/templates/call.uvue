@@ -1,25 +1,33 @@
 <template>
-	<view class="page">
-		<view v-if="view.visible" class="stage-wrap" :style="stageStyle">
+	<view class="page" :style="{ backgroundColor: theme.backgroundColor }">
+		<view v-if="view.visible && !shrinking" class="stage-wrap" :style="stageStyle">
 			<em-call-stage :view="view" :theme="theme" @accept="onAccept" @refuse="onRefuse" @hangup="onHangup"
 				@audio-changed="onAudioChanged" @video-changed="onVideoChanged" @media-command-failed="onMediaCommandFailed"
-				@rtc-report="onRtcReport" @error="onError" />
+				@invite-action="sendAction('group-invite', $event)" @rtc-report="onRtcReport" @join-failed="onJoinFailed" @error="onError" />
+			<view v-if="view.canMinimize" class="minimize" :style="minimizeStyle"
+				:accessibility-label="m.minimize" @click.stop="minimize">
+				<view class="minimize-disc">
+					<agora-call-icon name="collapse" :size="20" />
+				</view>
+			</view>
 		</view>
 
 		<view v-else class="fallback">
-			<text class="fallback-title">{{ failure ? '通话页无法打开' : '正在准备通话…' }}</text>
-			<text v-if="failure" class="fallback-tip">{{ failure }}</text>
-			<view v-if="failure" class="fallback-btn" @click="goBack">
-				<text class="fallback-btn-text">返回</text>
+			<text class="fallback-title" :style="{ color: theme.textColor }">{{ failure ? m.pageError : m.preparing }}</text>
+			<text v-if="failure" class="fallback-tip" :style="{ color: theme.mutedTextColor }">{{ failure }}</text>
+			<view v-if="failure" class="fallback-btn" :style="{ backgroundColor: theme.accentColor }" @click="goBack">
+				<text class="fallback-btn-text">{{ m.back }}</text>
 			</view>
 		</view>
 	</view>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, provide, nextTick } from 'vue'
 import { onBackPress, onLoad, onUnload } from '@dcloudio/uni-app'
+import { resolveMessages, systemLanguage } from '@/uni_modules/em-callkit-app-x/src/ui/language'
 import EmCallStage from '@/uni_modules/em-callkit-app-x/components/em-call-stage/em-call-stage.uvue'
+import AgoraCallIcon from '@/uni_modules/em-callkit-app-x/components/agora-call-icon/agora-call-icon.uvue'
 
 const VIEW_EVENT = 'em-callkit:view'
 const ACTION_EVENT = 'em-callkit:action'
@@ -54,26 +62,52 @@ function emptyView(): Record<string, any> {
 }
 
 const view = ref<Record<string, any>>(emptyView())
+let pageId = ''
+const shrinking = ref(false)
+provide('windowInfo', () => view.value.windowSession)
+function minimize() {
+	if (view.value.canMinimize && !ending.value && !shrinking.value)
+		uni.$emit('em-callkit:window', { type: 'minimize', pageId, callId: pageCallId.value })
+}
 const failure = ref('')
 const safeTop = ref(0)
+const topInset = ref(0)
 const pageCallId = ref('')
 const closing = ref(false)
 const ending = ref(false)
 const closedReported = ref(false)
 let readyTimer: ReturnType<typeof setTimeout> | null = null
 
-const theme = {
-	backgroundColor: '#0b0b0f',
-	textColor: '#ffffff',
-	mutedTextColor: 'rgba(255, 255, 255, 0.72)',
-	accentColor: '#4d7cfe',
-	dangerColor: '#ff3b30',
-	placeholderBackgroundColor: '#1b1e25'
-}
-const stageStyle = computed(() => ({ paddingTop: safeTop.value + 'px' }))
+const m = computed(() => view.value.messages || resolveMessages(systemLanguage()))
+const theme = computed(() => view.value.theme || {
+	backgroundColor: '#0b0b0f', textColor: '#ffffff', mutedTextColor: '#b9bac1', accentColor: '#4d7cfe'
+})
+watch(() => theme.value.surfaceAppearance || theme.value.appearance, value => {
+	if (!value || closing.value) return
+	uni.setNavigationBarColor({
+		frontColor: value === 'light' ? '#000000' : '#ffffff',
+		backgroundColor: theme.value.backgroundColor
+	})
+})
+// 顶栏已包含安全区，仅在单聊缺少安全区时由页面补状态栏高度。
+const stageStyle = computed(() => ({ paddingTop: (!view.value.groupMode && !topInset.value ? safeTop.value : 0) + 'px' }))
+const minimizeStyle = computed(() => ({
+	top: (view.value.groupMode ? topInset.value + 4 : (topInset.value || safeTop.value) + 6) + 'px'
+}))
 
 function handleView(next: any) {
 	if (closing.value || !next || typeof next !== 'object') return
+	if (pageId && next.pageId !== pageId) return
+	if (next.expired) { finish(); return }
+	if (shrinking.value && next.collapse) return
+	shrinking.value = false
+	if (next.collapse && pageId && next.callId === pageCallId.value) {
+		shrinking.value = true
+		nextTick(() => uni.navigateBack({ fail: () => {
+			uni.$emit('em-callkit:window', { type: 'cancel-collapse', collapseId: next.collapseId, pageId, callId: pageCallId.value })
+		} }))
+		return
+	}
 	if (pageCallId.value) {
 		if (next.callId && next.callId !== pageCallId.value) return
 		if (next.visible && next.callId !== pageCallId.value) return
@@ -81,6 +115,7 @@ function handleView(next: any) {
 		if (typeof next.callId !== 'string' || !next.callId) return
 		pageCallId.value = next.callId
 	}
+	if (next.endResetId && next.endResetId !== view.value.endResetId) ending.value = false
 	view.value = next
 	if (next.visible) {
 		failure.value = ''
@@ -92,13 +127,13 @@ function handleView(next: any) {
 
 function sendAction(type: string, payload: Record<string, any> = {}) {
 	if (type === 'ready') {
-		if (!closing.value) (uni as any).$emit(ACTION_EVENT, { type })
+		if (!closing.value) (uni as any).$emit(ACTION_EVENT, { type, pageId })
 		return
 	}
 	if (!pageCallId.value || (payload.callId && payload.callId !== pageCallId.value)) return
 	if (type !== 'closed' && (closing.value || ending.value)) return
 	if (type === 'refuse' || type === 'hangup' || type === 'back') ending.value = true
-	;(uni as any).$emit(ACTION_EVENT, { ...payload, type, callId: pageCallId.value })
+	;(uni as any).$emit(ACTION_EVENT, { ...payload, type, pageId, callId: pageCallId.value })
 }
 
 function endCall(type: string, payload: Record<string, any> = {}) {
@@ -153,6 +188,9 @@ function onMediaCommandFailed(payload: any) {
 function onRtcReport(report: any) {
 	if (report && typeof report.type === 'string') sendAction('rtc-event', { report })
 }
+function onJoinFailed(payload: any) {
+	endCall('hangup', { callId: payload.callId })
+}
 function onError(error: any) {
 	console.error('[CallPage] 通话页错误', error)
 }
@@ -171,10 +209,12 @@ watch(() => view.value.visible, (next) => {
 	if (!next) finish()
 })
 
-onLoad(() => {
+onLoad((query: any) => {
+	pageId = query?.ckPage || ''
 	try {
 		const info = (uni as any).getSystemInfoSync()
 		safeTop.value = Number(info && info.statusBarHeight) || 0
+		topInset.value = Number(info?.safeAreaInsets?.top) || 0
 	} catch (error) {
 		safeTop.value = 0
 	}
@@ -182,14 +222,20 @@ onLoad(() => {
 	sendAction('ready')
 	readyTimer = setTimeout(() => {
 		if (!view.value.visible && !failure.value) {
-			failure.value = '宿主未推送通话数据，请确认已初始化 CallKit 并挂载 attachCallStageHost'
+			failure.value = m.value.noData
 		}
 	}, 3000)
 })
 
 onBackPress(() => {
-	if (!view.value.visible) return false
-	endCall('back')
+	if (closing.value || shrinking.value || !view.value.visible) return false
+	if (view.value.accepting) return true
+	if (view.value.invitePicker) {
+		sendAction('group-invite', { op: 'close' })
+		return true
+	}
+	if (view.value.canMinimize && view.value.backToMinimize) minimize()
+	else endCall('back')
 	return true
 })
 
@@ -202,6 +248,24 @@ onUnload(() => {
 </script>
 
 <style>
+.minimize {
+	z-index: 50;
+	position: absolute;
+	left: 12px;
+	width: 44px;
+	height: 44px;
+	align-items: center;
+	justify-content: center;
+}
+.minimize-disc {
+	width: 36px;
+	height: 36px;
+	border-radius: 18px;
+	background-color: rgba(48, 51, 60, 0.85);
+	align-items: center;
+	justify-content: center;
+}
+
 .page {
 	flex: 1;
 	flex-direction: column;

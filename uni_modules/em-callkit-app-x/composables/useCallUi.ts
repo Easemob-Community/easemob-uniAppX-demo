@@ -1,4 +1,6 @@
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { zhCN, formatMessage, rtcErrorKey, type CallMessages } from '../src/ui/messages'
+import { pageSession } from '../src/rtc/pageSession.js'
+import { inject, ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { RtcCallSession } from '@/uni_modules/em-agora-rtc-uts-x/rtc-call-session'
 import {
   CALL_STATE,
@@ -39,13 +41,13 @@ const SESSION_TO_UI_STATE: Record<string, CallUiState> = {
   [CALL_STATE.DISPOSED]: CALL_UI_STATE.DISPOSED
 }
 
-const UI_STATE_STATUS_TEXT: Record<string, string> = {
-  [CALL_UI_STATE.IDLE]: '准备通话',
-  [CALL_UI_STATE.REQUESTING_PERMISSION]: '正在申请音视频权限',
-  [CALL_UI_STATE.INITIALIZING]: '正在初始化 RTC',
-  [CALL_UI_STATE.JOINING]: '正在加入频道',
-  [CALL_UI_STATE.JOINED]: '已加入频道',
-  [CALL_UI_STATE.LEAVING]: '正在退出频道'
+const UI_STATE_STATUS_TEXT: Record<string, keyof CallMessages> = {
+  [CALL_UI_STATE.IDLE]: 'prepare',
+  [CALL_UI_STATE.REQUESTING_PERMISSION]: 'requesting',
+  [CALL_UI_STATE.INITIALIZING]: 'initializing',
+  [CALL_UI_STATE.JOINING]: 'joiningChannel',
+  [CALL_UI_STATE.JOINED]: 'joined',
+  [CALL_UI_STATE.LEAVING]: 'leaving'
 }
 
 export interface CallUiProps {
@@ -93,8 +95,11 @@ export type CallUiEmit = (event: string, payload?: any) => void
  * 一对一/一对多组件只处理自己的远端用户展示与视频绑定。
  */
 export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHooks = {}) {
-  // 一个组件实例对应一个 Session；不要在多个组件之间共享可变 Session 状态。
-  const session = new RtcCallSession()
+  // 小窗模式仅持有页面代理，原生会话归宿主。
+  const info = inject<() => any>('windowInfo', () => null)()
+  const proxy = info ? pageSession(info) : null
+  const session: RtcCallSession & { startedAt?: number; selected?: number; select?: (uid: number) => void } =
+    proxy || new RtcCallSession()
   const callState = ref<CallUiState>(CALL_UI_STATE.IDLE)
   const busy = ref(false)
   // 主动挂断后保持退出态，直到页面销毁，避免闪回「加入通话」。
@@ -104,10 +109,13 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
   const joinedUid = ref(0)
   const audioMuted = ref(Boolean(props.initialAudioMuted))
   const videoMuted = ref(Boolean(props.initialVideoMuted))
-  const speakerphoneEnabled = ref(true)
+  const speakerphoneEnabled = ref<boolean>(info?.speaker ?? true)
   const previewSuspended = ref(false)
   const reconnecting = ref(false)
-  const statusText = ref('准备通话')
+  const getMessages = inject<() => CallMessages>('callMessages', () => zhCN)
+  const m = computed(() => getMessages())
+  const statusKey = ref<keyof CallMessages>('prepare')
+  const statusText = computed(() => m.value[statusKey.value])
   const lastError = ref<Error | null>(null)
   const windowWidth = ref(375)
   const windowHeight = ref(667)
@@ -141,7 +149,9 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
   )
 
   const theme = computed(() => props.theme || {})
-  const rootStyle = computed(() => ({ backgroundColor: theme.value.backgroundColor || '#0b0b0f' }))
+  const rootStyle = computed(() => ({
+    backgroundColor: theme.value.backgroundColor || '#0b0b0f'
+  }))
   const headerStyle = computed(() => ({ backgroundColor: theme.value.headerBackgroundColor || 'transparent' }))
   const textStyle = computed(() => ({ color: theme.value.textColor || '#ffffff' }))
   const mutedTextStyle = computed(() => ({ color: theme.value.mutedTextColor || 'rgba(255, 255, 255, 0.72)' }))
@@ -165,7 +175,7 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
     const normalized = error instanceof Error ? error : new Error(String(error))
     rtcLogger.error('UI ERROR', { error: normalized })
     lastError.value = normalized
-    statusText.value = (normalized as any).userMessage || normalized.message || String(normalized)
+    statusKey.value = rtcErrorKey(normalized)
     emit('error', normalized)
   }
 
@@ -209,8 +219,8 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
       return
     }
     let text = UI_STATE_STATUS_TEXT[uiState]
-    if (state === CALL_STATE.READY && previous === CALL_STATE.LEAVING) text = '已退出频道'
-    if (text && !reconnecting.value) statusText.value = text
+    if (state === CALL_STATE.READY && previous === CALL_STATE.LEAVING) text = 'left'
+    if (text && !reconnecting.value) statusKey.value = text
     updateCallState(uiState, state)
   }
 
@@ -239,11 +249,11 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
     const reason = Number(data.reason)
     if (state === RTC_CONNECTION_STATE.RECONNECTING) {
       reconnecting.value = true
-      statusText.value = '网络不稳定，正在重连…'
+      statusKey.value = 'unstable'
     } else if (state === RTC_CONNECTION_STATE.CONNECTED) {
       if (reconnecting.value) {
         reconnecting.value = false
-        statusText.value = '连接已恢复'
+        statusKey.value = 'recovered'
       }
     } else if (state === RTC_CONNECTION_STATE.DISCONNECTED || state === RTC_CONNECTION_STATE.FAILED) {
       reconnecting.value = false
@@ -254,6 +264,8 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
   }
 
   function registerSessionEvents() {
+    proxy?.onPreviewResumed(() => hooks.onPreviewResumed?.())
+    proxy?.onSpeaker((enabled: boolean) => { speakerphoneEnabled.value = enabled })
     session.onStateChange((state, previous) => {
       handleSessionState(state, previous)
     })
@@ -264,7 +276,7 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
       const uid = Number(data.uid)
       localUid.value = uid
       joinedUid.value = uid
-      statusText.value = '已加入频道'
+      statusKey.value = 'joined'
       updateCallState(CALL_UI_STATE.JOINED, CALL_STATE.JOINED)
       emit('joined', data)
       hooks.onCallJoined?.(data)
@@ -324,7 +336,7 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
     busy.value = true
     lastError.value = null
     reconnecting.value = false
-    statusText.value = '正在加入频道'
+    statusKey.value = 'joiningChannel'
     emit('joining')
     try {
       const result = await session.join({
@@ -349,7 +361,7 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
       } as any)
       // RtcCallSession 入房默认按 publishVideo 设音频路由（语音为听筒）；
       // CallKit 音视频统一默认开启扬声器，目标态与 publishVideo 不同时在入房后覆盖路由。
-      if (!disposed.value && typeof session.setSpeakerphoneEnabled === 'function' &&
+      if (!disposed.value && !info && typeof session.setSpeakerphoneEnabled === 'function' &&
         Boolean(speakerphoneEnabled.value) !== Boolean(isVideo.value)) {
         try {
           await session.setSpeakerphoneEnabled(Boolean(speakerphoneEnabled.value))
@@ -408,6 +420,10 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
   async function hangUp() {
     if (disposed.value) return
     const hangupUid = Number(joinedUid.value || localUid.value || 0)
+    if (info) {
+      emit('hangup', { uid: hangupUid })
+      return
+    }
     // 从点击挂断开始就进入退场态，覆盖 leave 尚未开始的场景。
     ending.value = true
     try {
@@ -442,8 +458,12 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
 
   async function setAudioMuted(muted: boolean) {
     if (!session.engineReady || disposed.value) return
-    await session.muteLocalAudio(Boolean(muted))
+    const applied: unknown = await session.muteLocalAudio(Boolean(muted))
     if (disposed.value) return
+    if (info) {
+      if (applied) emit('audio-changed', { muted: Boolean(muted) })
+      return
+    }
     audioMuted.value = Boolean(muted)
     emit('audio-changed', { muted: audioMuted.value })
   }
@@ -453,10 +473,11 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
     if (!isVideo.value || !session.engineReady || disposed.value) return
     const nextMuted = Boolean(muted)
     if (nextMuted) hooks.beforeLocalVideoDisabled?.()
+    let applied: unknown
     try {
-      await session.enableLocalVideo(!nextMuted)
+      applied = await session.enableLocalVideo(!nextMuted)
       if (disposed.value) return
-      if (!nextMuted) {
+      if (!nextMuted && !info) {
         try {
           await session.startPreview()
           if (disposed.value) return
@@ -472,6 +493,10 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
       // 关闭失败时恢复此前解绑的 Canvas；开启失败则保持原有关闭占位。
       if (!disposed.value && nextMuted) hooks.onLocalVideoChanged?.(videoMuted.value)
       throw error
+    }
+    if (info) {
+      if (applied) emit('video-changed', { muted: nextMuted })
+      return
     }
     videoMuted.value = nextMuted
     emit('video-changed', { muted: nextMuted })
@@ -606,15 +631,17 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
     audioMuted.value = Boolean(value)
   })
   watch(() => props.initialVideoMuted, (value) => {
+    const previous = videoMuted.value
     videoMuted.value = isVideo.value && Boolean(value)
+    if (info && previous !== videoMuted.value && joined.value) hooks.onLocalVideoChanged?.(videoMuted.value)
   })
 
   onMounted(() => {
-    registerAppPreviewEvents()
+    if (!proxy) registerAppPreviewEvents()
     // 错误已通过 error 事件上报，这里避免自动入房产生未处理的 Promise reject。
     if (props.autoJoin !== false) join().catch(() => {})
   })
-  onUnmounted(() => {
+  onBeforeUnmount(() => {
     teardown()
   })
 
@@ -631,7 +658,7 @@ export function useCallUi(props: CallUiProps, emit: CallUiEmit, hooks: CallUiHoo
     speakerphoneEnabled,
     previewSuspended,
     reconnecting,
-    statusText,
+    m, formatMessage, statusKey, statusText,
     lastError,
     windowWidth,
     windowHeight,

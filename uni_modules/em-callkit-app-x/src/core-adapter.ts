@@ -1,3 +1,4 @@
+import { loadGroupIds } from './im/groupMembers'
 import {
   CALL_TYPE,
   CallKitCore,
@@ -85,7 +86,12 @@ export function createUniappAppCallKit(options: CreateUniappAppCallKitOptions): 
     throw new TypeError('[createUniappAppCallKit] createRtcSession 或 rtcAdapter 必传')
   }
 
-  const imAdapter = createSDK5IMAdapter(options.client)
+  // Core 的 incomingCall 只保留群名。按 callId 暂存原始邀请里的群头像。
+  const avatars = new Map<string, string>()
+  const imAdapter = createSDK5IMAdapter(options.client, (id, url) => {
+    if (avatars.size >= 32) avatars.delete(avatars.keys().next().value!)
+    avatars.set(id, url)
+  }, options.logger)
   let core!: CallKitCore
   let callUi: CallUiBridge | undefined
   let disposed = false
@@ -144,14 +150,16 @@ export function createUniappAppCallKit(options: CreateUniappAppCallKitOptions): 
 
   core = new CallKitCore({
     imClient: imAdapter.connection,
+    requireRtcAppId: (ownership === 'component' || !!ownedRtcAdapter) && !options.defaultRtcAppId?.trim(),
     userProfile: options.userProfile,
     // 'component' 时显式不传，Core 内部 handleRtcEvent 有 if (!adapter) return 守卫
     ...(rtcAdapter ? { rtcAdapter } : {}),
-    createMessage: (payload: any) => imAdapter.createMessage(payload),
-    onEvent: (event) => {
-      callUi?.handleEvent(event)
-      options.onEvent?.(event)
-    }
+    createMessage: (payload: any) => imAdapter.createMessage(payload)
+  })
+
+  const offCore = core.onEvent((event) => {
+    callUi?.handleEvent(event)
+    options.onEvent?.(event)
   })
 
   ownedRtcAdapter?.setReportHandler((report) => {
@@ -165,6 +173,7 @@ export function createUniappAppCallKit(options: CreateUniappAppCallKitOptions): 
       resolveRtcAppId,
       localUserId: options.userProfile?.userId,
       resolveProfile: options.resolveProfile,
+      resolveGroupAvatar: id => avatars.get(id),
       resolveRtcUserId: async (uid) => {
         const known = options.knownParticipants?.find((participant) => String(participant.uid) === String(uid))
         if (known?.userId) return known.userId
@@ -176,6 +185,9 @@ export function createUniappAppCallKit(options: CreateUniappAppCallKitOptions): 
       },
       logger: options.logger
     })
+    callUi.loadGroupIds = (groupId) => loadGroupIds(currentClient, groupId,
+      currentClient.getCurrentUserId?.() || options.userProfile?.userId || '')
+    callUi.loadInviteProfiles = imAdapter.fetchUserInfoById
   }
 
   return {
@@ -190,6 +202,8 @@ export function createUniappAppCallKit(options: CreateUniappAppCallKitOptions): 
       cachedRtcAppId = ''
       rtcAppIdEpoch += 1
       rtcAppIdTask = null
+      avatars.clear()
+      callUi?.reset()
       callUi?.invalidateRtcAppId()
       imAdapter.updateClient(nextClient)
       core.updateImClient(imAdapter.connection)
@@ -197,6 +211,7 @@ export function createUniappAppCallKit(options: CreateUniappAppCallKitOptions): 
     async dispose() {
       if (disposed) return
       disposed = true
+      offCore()
       callUi?.dispose()
       await core.destroy()
       if (ownedRtcAdapter) await ownedRtcAdapter.dispose()

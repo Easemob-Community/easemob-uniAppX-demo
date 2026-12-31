@@ -1,0 +1,35 @@
+import View from 'android.view.View'
+import Looper from 'android.os.Looper'
+import { setupVideoView, clearVideoView } from '@/uni_modules/em-agora-rtc-uts-x'
+
+let listener: ((payload: string) => void) | null = null
+
+@UTSJS.keepAlive
+export function setMiniWindowListener(callback: ((payload: string) => void) | null): void {
+  listener = callback
+}
+
+function runOnMainThread(action : () => void) {
+  if (Looper.myLooper() == Looper.getMainLooper()) {
+    action()
+  } else {
+    UTSAndroid.getDispatcher('main').async(function(_) {
+      action()
+    }, null)
+  }
+}
+
+export function sendMiniWindow(raw: string): void {
+  runOnMainThread(() => {
+    EmMiniWindow.command(UTSAndroid.getAppContext()!, raw,
+      (view: View | null, value: string): boolean => {
+        const uid = parseInt(value)
+        if (uid <= 0) return false
+        if (view == null) {
+          return clearVideoView(uid) == 0
+        }
+        return setupVideoView(view!, uid, 'hidden') == 0
+      },
+      (payload: string): void => { listener?.(payload) })
+  })
+}

@@ -7,7 +7,7 @@
 		:reject-text="rejectText" @accept="emit('accept')" @refuse="emit('refuse')" @hangup="emit('hangup')"
 		@audio-changed="emit('audio-changed', $event)" @video-changed="emit('video-changed', $event)"
 		@media-command-failed="emit('media-command-failed', $event)" @rtc-report="emit('rtc-report', $event)"
-		@error="emit('error', $event)" />
+		@invite-action="emit('invite-action', $event)" @join-failed="emit('join-failed', $event)" @error="emit('error', $event)" />
 </template>
 
 <script setup lang="ts">
@@ -23,8 +23,8 @@ withDefaults(defineProps<{
 }>(), {
 	theme: () => ({}),
 	groupColumns: 3,
-	acceptText: '接听',
-	rejectText: '拒绝'
+	acceptText: '',
+	rejectText: ''
 })
 
 const emit = defineEmits([
@@ -35,6 +35,7 @@ const emit = defineEmits([
 	'video-changed',
 	'media-command-failed',
 	'rtc-report',
+	'invite-action', 'join-failed',
 	'error'
 ])
 </script>

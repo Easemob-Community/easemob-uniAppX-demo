@@ -134,7 +134,11 @@ function toRtcUid(value: number | string): number {
  * - getRTCTokenInfo 替代 getRTCToken
  * - getUserIdsWithRTCUids 替代 getUserIdByRTCUIds
  */
-export function createSDK5IMAdapter(initialClient: SDK5ChatClient): SDK5IMAdapter {
+export function createSDK5IMAdapter(
+  initialClient: SDK5ChatClient,
+  onGroupAvatar?: (callId: string, avatar: string) => void,
+  logger?: (message: string, data?: unknown) => void
+): SDK5IMAdapter {
   assertChatClient(initialClient)
   let client = initialClient
   /**
@@ -219,6 +223,11 @@ export function createSDK5IMAdapter(initialClient: SDK5ChatClient): SDK5IMAdapte
           const normalized = normalizeIncomingMessage(message)
           if (!normalized) return
           if (normalized.kind === 'text') {
+            const ext = message.ext
+            const avatar = (ext?.callkitGroupInfo as { groupAvatar?: unknown })?.groupAvatar
+            if (ext?.action === 'invite' && typeof ext.callId === 'string' && typeof avatar === 'string') {
+              onGroupAvatar?.(ext.callId, avatar)
+            }
             await handlers.onTextMessage?.(normalized.message)
           } else {
             await handlers.onCmdMessage?.(normalized.message)
@@ -249,12 +258,32 @@ export function createSDK5IMAdapter(initialClient: SDK5ChatClient): SDK5IMAdapte
         throw new TypeError('[SDK5IMAdapter] getRTCToken 缺少 channel')
       }
       const info = await client.getRTCTokenInfo({ channelName: channel.trim() })
+      // SDK5 直接透传 expires_in / expire / expireAt。绝对时间必须与当前时间比较，
+      // 不能把已过期的秒级时间戳当成有效期。短时长按秒计，从请求返回时开始。
+      const raw = info.expireAt
+      const now = Date.now()
+      let expireIn = 0
+      let format = 'invalid'
+      if (Number.isSafeInteger(raw) && raw > 0) {
+        if (raw >= 1e12) {
+          format = 'epoch-ms'
+          expireIn = Math.max(0, raw - now)
+        } else if (raw >= 1e9 && raw < 1e10) {
+          format = 'epoch-s'
+          expireIn = Math.max(0, raw * 1000 - now)
+        } else if (raw <= 7 * 86400) {
+          // 仅兼容 7 天以内的秒数，避免把异常时间戳解释成超长有效期。
+          format = 'ttl-s'
+          expireIn = raw * 1000
+        }
+      }
+      logger?.('[RTC] credential expiry', { raw, now, format, expireIn })
       return {
         data: {
           RTCToken: info.rtcToken,
           appId: info.appId,
           RTCUId: info.rtcUid,
-          expireIn: Math.max(0, info.expireAt - Date.now())
+          expireIn
         }
       }
     },

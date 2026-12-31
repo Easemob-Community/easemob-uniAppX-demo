@@ -24,6 +24,11 @@ export interface RtcError extends Error {
 
 /** 默认 UI 受约束的运行时应主题；颜色为字符串，其余布局差异请用插槽或自建皮肤。 */
 export interface AgoraCallTheme {
+  /** 画面上的姓名标签、悬浮窗背景、邀请面板背景和链接色 */
+  cardLabelColor ?: string
+  overlayBackgroundColor ?: string
+  sheetBackgroundColor ?: string
+  linkColor ?: string
   /** 通话根容器背景 */
   backgroundColor ?: string
   /** 头部背景 */

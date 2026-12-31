@@ -109,6 +109,11 @@
 					>
 						<view :class="ns.e('media-tile')">
 							<EmIcon :name="item.icon" :size="26" :class="ns.e('media-tile-icon')" />
+							<view v-if="item.key === 'call'" class="demo-call-wave">
+								<view class="demo-call-bar" />
+								<view class="demo-call-bar demo-call-bar--center" />
+								<view class="demo-call-bar" />
+							</view>
 						</view>
 						<text :class="ns.e('media-label')">{{ item.text }}</text>
 					</view>
@@ -330,7 +335,7 @@
 		}
 		// #ifdef APP-ANDROID || APP-IOS
 		if (props.showCallActions) {
-			items.push({ key: 'call', text: t('demo.chat.call.video'), icon: 'video-filled' })
+			items.push({ key: 'call', text: t('demo.chat.call.video'), icon: 'video' })
 		}
 		// #endif
 		return items
@@ -363,5 +368,28 @@
 
 	.demo-media-item {
 		margin-bottom: 16px;
+	}
+
+	/* 声波对齐摄像机机身的中心，避开右侧镜头。 */
+	.demo-call-wave {
+		position: absolute;
+		left: 21px;
+		top: 24px;
+		width: 8px;
+		height: 9px;
+		flex-direction: row;
+		align-items: center;
+		justify-content: space-between;
+	}
+
+	.demo-call-bar {
+		width: 1.6px;
+		height: 5px;
+		border-radius: 1px;
+		background-color: var(--em-text-primary);
+	}
+
+	.demo-call-bar--center {
+		height: 9px;
 	}
 </style>

@@ -7,9 +7,9 @@
 			<view v-if="!mainVideoOn" class="placeholder" :style="[stageStyle, placeholderStyle]">
 				<slot v-if="mainUid === 0" name="local-placeholder" :uid="localUid" :muted="videoMuted">
 					<view class="avatar-circle" :style="accentStyle">
-						<text class="placeholder-avatar-text">我</text>
+						<text class="placeholder-avatar-text">{{ m.me }}</text>
 					</view>
-					<text class="placeholder-text" :style="mutedTextStyle">本地摄像头已关闭</text>
+					<text class="placeholder-text" :style="mutedTextStyle">{{ m.localCameraOff }}</text>
 				</slot>
 				<slot v-else name="remote-placeholder" :uid="remoteUid" :video-off="remoteVideoOff">
 					<view class="avatar-circle" :style="hasRemoteAvatar ? {} : (remoteInitial ? accentStyle : {})">
@@ -19,7 +19,7 @@
 						<agora-call-icon v-else name="user" :size="46" />
 					</view>
 					<text v-if="remoteName" class="placeholder-name" :style="textStyle">{{ remoteName }}</text>
-					<text class="placeholder-text" :style="mutedTextStyle">对方摄像头已关闭</text>
+					<text class="placeholder-text" :style="mutedTextStyle">{{ m.remoteCameraOff }}</text>
 				</slot>
 			</view>
 
@@ -29,7 +29,7 @@
 				class="remote-mute-banner" :style="{ top: remoteMuteTop + 'px' }">
 				<view class="remote-mute-pill">
 					<agora-call-icon name="microphone-off" :size="14" />
-					<text class="remote-mute-text">对方麦克风已关闭</text>
+					<text class="remote-mute-text">{{ m.remoteMicOff }}</text>
 				</view>
 			</view>
 
@@ -38,7 +38,7 @@
 					:corner-radius="10" :style="smallVideoStyle" @bind-error="reportVideoBindError" />
 				<view v-if="!smallVideoOn" class="placeholder small-placeholder" :style="[smallVideoStyle, placeholderStyle]">
 					<view v-if="smallUid === 0" class="small-avatar" :style="accentStyle">
-						<text class="small-avatar-text">我</text>
+						<text class="small-avatar-text">{{ m.me }}</text>
 					</view>
 					<view v-else class="small-avatar" :style="hasRemoteAvatar ? {} : (remoteInitial ? accentStyle : {})">
 						<image v-if="hasRemoteAvatar" class="small-avatar-image"
@@ -46,7 +46,7 @@
 						<text v-else-if="remoteInitial" class="small-avatar-text">{{ remoteInitial }}</text>
 						<agora-call-icon v-else name="user" :size="22" />
 					</view>
-					<text class="small-placeholder-text" :style="mutedTextStyle">已关摄像头</text>
+					<text class="small-placeholder-text" :style="mutedTextStyle">{{ m.cameraOff }}</text>
 				</view>
 				<view v-if="smallWindowAudioMuted" class="small-mute-badge">
 					<agora-call-icon name="microphone-off" :size="13" />
@@ -73,7 +73,7 @@
 			</view>
 			<text class="audio-name" :style="textStyle">{{ audioName }}</text>
 			<text v-if="audioMeta" class="audio-meta" :style="mutedTextStyle">{{ audioMeta }}</text>
-			<text v-if="remoteUid && remoteAudioMuted" class="audio-hint" :style="mutedTextStyle">对方麦克风已关闭</text>
+			<text v-if="remoteUid && remoteAudioMuted" class="audio-hint" :style="mutedTextStyle">{{ m.remoteMicOff }}</text>
 			<slot name="remote-overlay" :uid="remoteUid" :audio-muted="remoteAudioMuted" :video-off="remoteVideoOff" />
 		</view>
 
@@ -116,22 +116,22 @@
 
 		<view v-if="showStatus && !callingVisible" class="status-panel" :style="{ top: statusTop + 'px' }">
 			<slot v-if="isPermissionError" name="permission-denied" :error="lastError" :state="callState">
-				<text class="status-text" :style="errorTextStyle">{{ statusText }}</text>
+				<text class="status-text" :class="{ 'status-light': (theme.surfaceAppearance || theme.appearance) === 'light' }" :style="errorTextStyle">{{ statusText }}</text>
 			</slot>
 			<slot v-else-if="lastError" name="error" :error="lastError" :state="callState">
-				<text class="status-text" :style="errorTextStyle">{{ statusText }}</text>
+				<text class="status-text" :class="{ 'status-light': (theme.surfaceAppearance || theme.appearance) === 'light' }" :style="errorTextStyle">{{ statusText }}</text>
 			</slot>
 			<slot v-else-if="joining" name="loading" :state="callState">
-				<text class="status-text" :style="statusTextStyle">{{ statusText }}</text>
+				<text class="status-text" :class="{ 'status-light': (theme.surfaceAppearance || theme.appearance) === 'light' }" :style="statusTextStyle">{{ statusText }}</text>
 			</slot>
 			<slot v-else-if="joined && !remoteUid" name="waiting" :state="callState">
-				<text class="status-text" :style="statusTextStyle">等待对方加入</text>
+				<text class="status-text" :class="{ 'status-light': (theme.surfaceAppearance || theme.appearance) === 'light' }" :style="statusTextStyle">{{ m.waitPeer }}</text>
 			</slot>
 			<slot v-else name="status" :state="callState" :status-text="statusText">
-				<text class="status-text" :style="statusTextStyle">{{ statusText }}</text>
+				<text class="status-text" :class="{ 'status-light': (theme.surfaceAppearance || theme.appearance) === 'light' }" :style="statusTextStyle">{{ statusText }}</text>
 			</slot>
 			<view v-if="canJoin && (!autoJoin || lastError)" class="join-button" :style="accentStyle"
-				@click="startJoin"><text class="join-button-text" :style="textStyle">{{ lastError ? '重试' : '加入通话' }}</text></view>
+				@click="startJoin"><text class="join-button-text" :style="{ color: '#ffffff' }">{{ lastError ? m.retry : m.join }}</text></view>
 		</view>
 
 		<view v-if="chromeShown" class="controls" :style="controlsStyle" @click="handleChromeInteraction">
@@ -143,24 +143,24 @@
 							<slot name="audio-icon" :muted="audioMuted"><agora-call-icon
 									:name="audioMuted ? 'microphone-off' : 'microphone'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">麦克风</text>
-						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? '已关闭' : '已开启' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.mic }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? m.off : m.on }}</text>
 					</view>
 					<view class="control-item" :style="controlItemStyle">
 						<view class="control-button" :style="videoMuted ? controlOffStyle : controlStyle" @click="toggleVideo">
 							<slot name="video-icon" :muted="videoMuted"><agora-call-icon
 									:name="videoMuted ? 'video-off' : 'video'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">摄像头</text>
-						<text class="control-state" :style="mutedTextStyle">{{ videoMuted ? '已关闭' : '已开启' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.camera }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ videoMuted ? m.off : m.on }}</text>
 					</view>
 					<view class="control-item" :style="controlItemStyle">
 						<view class="control-button" :style="speakerphoneEnabled ? controlStyle : controlOffStyle" @click="toggleSpeaker">
 							<slot name="speaker-icon" :enabled="speakerphoneEnabled"><agora-call-icon
 									:name="speakerphoneEnabled ? 'speaker' : 'earpiece'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">扬声器</text>
-						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? '已开启' : '已关闭' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.speaker }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? m.on : m.off }}</text>
 					</view>
 				</view>
 				<view class="action-row">
@@ -170,8 +170,8 @@
 							<slot name="audio-icon" :muted="audioMuted"><agora-call-icon
 									:name="audioMuted ? 'microphone-off' : 'microphone'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">麦克风</text>
-						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? '已关闭' : '已开启' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.mic }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ audioMuted ? m.off : m.on }}</text>
 					</view>
 
 					<view class="control-item" :style="controlItemStyle">
@@ -185,15 +185,15 @@
 						<view class="control-button" :style="controlStyle" @click="flipCamera">
 							<slot name="camera-icon"><agora-call-icon name="camera-switch" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">翻转摄像头</text>
+						<text class="control-label" :style="textStyle">{{ m.flip }}</text>
 					</view>
 					<view v-else class="control-item" :style="controlItemStyle">
 						<view class="control-button" :style="speakerphoneEnabled ? controlStyle : controlOffStyle" @click="toggleSpeaker">
 							<slot name="speaker-icon" :enabled="speakerphoneEnabled"><agora-call-icon
 									:name="speakerphoneEnabled ? 'speaker' : 'earpiece'" :size="26" /></slot>
 						</view>
-						<text class="control-label" :style="textStyle">扬声器</text>
-						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? '已开启' : '已关闭' }}</text>
+						<text class="control-label" :style="textStyle">{{ m.speaker }}</text>
+						<text class="control-state" :style="mutedTextStyle">{{ speakerphoneEnabled ? m.on : m.off }}</text>
 					</view>
 				</view>
 			</slot>
@@ -285,7 +285,7 @@
 		showCallingLoading: true,
 		callingText: '',
 		callingBackground: '',
-		callingHangupText: '取消',
+		callingHangupText: '',
 		outgoingRingtone: '',
 		incomingRingtone: '',
 		ringtoneEnabled: true,
@@ -327,7 +327,7 @@
 	const {
 		session, callState, disposed, localUid,
 		audioMuted, videoMuted, speakerphoneEnabled,
-		reconnecting, statusText, lastError, windowWidth, windowHeight,
+		reconnecting, m, statusKey, statusText, lastError, windowWidth, windowHeight,
 		safeAreaTop, safeAreaBottom, isVideo, joined, joining, canJoin,
 		isPermissionError, rootStyle, headerStyle, textStyle, mutedTextStyle,
 		statusTextStyle, errorTextStyle, placeholderStyle, controlStyle,
@@ -378,10 +378,11 @@
 	let appHidden = false
 
 	const theme = computed(() => props.theme || {})
-	const defaultTitle = computed(() => isVideo.value ? '一对一音视频通话' : '一对一语音通话')
+	const defaultTitle = computed(() => isVideo.value ? m.value.videoCall : m.value.voiceCall)
 	const headerHeight = computed(() => safeAreaTop.value + 56)
 	const headerContainerStyle = computed(() => ({
 		...headerStyle.value,
+		backgroundColor: isVideo.value && (props.theme.surfaceAppearance || props.theme.appearance) === 'light' ? 'rgba(243, 245, 250, 0.9)' : headerStyle.value.backgroundColor,
 		paddingTop: safeAreaTop.value + 'px',
 		height: headerHeight.value + 'px'
 	}))
@@ -398,7 +399,7 @@
 	const audioName = computed(() => {
 		if (props.remoteName) return props.remoteName
 		if (props.title) return props.title
-		return remoteUid.value ? '远端用户' : '等待对方加入'
+		return remoteUid.value ? m.value.remote : m.value.waitPeer
 	})
 	const audioMeta = computed(() => {
 		if (joined.value && remoteUid.value > 0) return ''
@@ -430,7 +431,7 @@
 		if (props.callDirection === 'incoming' && props.ringing) return true
 		return joining.value || joined.value
 	})
-	const callingName = computed(() => props.remoteName || '对方')
+	const callingName = computed(() => props.remoteName || m.value.peer)
 	const callingAvatar = computed(() => props.remoteAvatar || '')
 	const hasRemoteAvatar = computed(() => Boolean(callingAvatar.value && !callingAvatarFailed.value))
 	const remoteInitial = computed(() => {
@@ -441,7 +442,9 @@
 		backgroundColor: isVideo.value ? 'transparent' : (theme.value.callingBackgroundColor || '#0b0b0f')
 	}))
 	const callingScrimStyle = computed(() => ({
-		backgroundColor: theme.value.callingScrimColor || (isVideo.value ? 'rgba(0, 0, 0, 0.18)' : 'rgba(0, 0, 0, 0.35)')
+		backgroundColor: theme.value.callingScrimColor || (isVideo.value
+			? ((theme.value.surfaceAppearance || theme.value.appearance) === 'light' ? 'rgba(243, 245, 250, 0.76)' : 'rgba(0, 0, 0, 0.18)')
+			: (theme.value.surfaceAppearance || theme.value.appearance) === 'light' ? 'transparent' : 'rgba(0, 0, 0, 0.35)')
 	}))
 	const callingContentStyle = computed(() => ({
 		paddingBottom: (safeAreaBottom.value + (isVideo.value ? 240 : 200)) + 'px'
@@ -459,7 +462,7 @@
 		if (!props.callingText) return ''
 		return String(props.callingText).replace(/\{name\}/g, callingName.value)
 	})
-	const hangupLabel = computed(() => callingVisible.value ? (props.callingHangupText || '取消') : '挂断')
+	const hangupLabel = computed(() => callingVisible.value ? (props.callingHangupText || m.value.cancel) : m.value.hangup)
 	const outgoingCalling = computed(() => {
 		if (props.callDirection !== 'outgoing') return false
 		if (lastError.value || reconnecting.value) return false
@@ -836,8 +839,8 @@
 	}
 	function startDurationTimer() {
 		stopDurationTimer()
-		durationStartedAt = Date.now()
-		durationSeconds.value = 0
+		durationStartedAt = session.startedAt || Date.now()
+		refreshDuration()
 		durationTimer = setInterval(() => refreshDuration(), 1000)
 	}
 	function refreshDuration() {
@@ -879,7 +882,7 @@
 		remoteAudioMuted.value = false
 		remoteJoinedOnce.value = true
 		primaryView.value = 'remote'
-		statusText.value = '正在通话'
+		statusKey.value = 'inCall'
 		if (props.durationStart === 'remote-joined') startDurationTimer()
 		showChrome('force')
 		scheduleChromeAutoHide()
@@ -892,7 +895,7 @@
 		remoteVideoOff.value = false
 		remoteAudioMuted.value = false
 		primaryView.value = 'remote'
-		statusText.value = '等待对方加入'
+		statusKey.value = 'waitPeer'
 		stopDurationTimer()
 		durationStartedAt = 0
 		durationSeconds.value = 0
@@ -1367,6 +1370,7 @@
 		text-overflow: ellipsis;
 	}
 
+
 	.audio-meta {
 		margin-top: 8px;
 		font-size: 14px;
@@ -1484,6 +1488,7 @@
 	}
 
 	.top-duration {
+		line-height: 20px;
 		position: absolute;
 		left: 80px;
 		right: 80px;
@@ -1519,6 +1524,7 @@
 	}
 
 	.controls {
+		background-color: transparent;
 		position: absolute;
 		left: 0;
 		right: 0;
@@ -1592,5 +1598,8 @@
 
 	.join-button-text {
 		font-size: 16px;
+	}
+	.status-light {
+		background-color: rgba(255, 255, 255, 0.92);
 	}
 </style>

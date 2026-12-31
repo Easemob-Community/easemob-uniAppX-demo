@@ -26,10 +26,18 @@
 				<text v-if="resultText !== ''" class="result" :class="{ 'result--error': checkFailed }">{{ resultText }}</text>
 			</view>
 		</scroll-view>
+		<!-- #ifdef APP-ANDROID || APP-IOS -->
+		<em-call-overlay :active="callOverlayActive" />
+		<!-- #endif -->
 	</view>
 </template>
 
-<script setup lang="ts">
+<script setup>
+	// #ifdef APP-ANDROID || APP-IOS
+	import EmCallOverlay from '@/uni_modules/em-callkit-app-x/components/em-call-overlay/em-call-overlay.uvue'
+	import { useCallOverlay } from '@/common/use-call-overlay'
+	const callOverlayActive = useCallOverlay()
+	// #endif
 	import { computed, ref } from 'vue'
 	import { CONNECTION_STATUS, EmKit, conversationStore, useLocale, useThemeChrome } from '@/uni_modules/easemob-uikit-uni/libs'
 	import { demoPrimaryColorStyle } from '@/common/theme-style'

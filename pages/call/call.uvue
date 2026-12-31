@@ -1,12 +1,13 @@
 <template>
-	<view class="page">
+	<view class="page" :style="{ backgroundColor: theme.backgroundColor }">
 		<!-- #ifdef APP-ANDROID || APP-IOS -->
-		<view v-if="view.visible" class="stage-wrap" :style="stageStyle">
+		<view v-if="view.visible && !shrinking" class="stage-wrap" :style="stageStyle">
 			<em-call-stage
 				:view="view"
 				:theme="theme"
 				:accept-text="t('demo.call.accept')"
 				:reject-text="t('demo.call.reject')"
+				@invite-action="sendAction('group-invite', $event)"
 				@accept="onAccept"
 				@refuse="onRefuse"
 				@hangup="onHangup"
@@ -14,14 +15,21 @@
 				@video-changed="onVideoChanged"
 				@media-command-failed="onMediaCommandFailed"
 				@rtc-report="onRtcReport"
+				@join-failed="onJoinFailed"
 				@error="onError"
 			/>
+			<view v-if="view.canMinimize" class="minimize" :style="minimizeStyle"
+				:accessibility-label="view.messages.minimize" @click.stop="minimize">
+				<view class="minimize-disc">
+					<agora-call-icon name="collapse" :size="20" />
+				</view>
+			</view>
 		</view>
 
 		<view v-else class="fallback">
-			<text class="fallback-title">{{ failure !== '' ? t('demo.call.openFailed') : t('demo.call.preparing') }}</text>
-			<text v-if="failure !== ''" class="fallback-tip">{{ failure }}</text>
-			<view v-if="failure !== ''" class="fallback-btn" @click="goBack">
+			<text class="fallback-title" :style="{ color: theme.textColor }">{{ failure !== '' ? t('demo.call.openFailed') : t('demo.call.preparing') }}</text>
+			<text v-if="failure !== ''" class="fallback-tip" :style="{ color: theme.mutedTextColor }">{{ failure }}</text>
+			<view v-if="failure !== ''" class="fallback-btn" :style="{ backgroundColor: theme.accentColor }" @click="goBack">
 				<text class="fallback-btn-text">{{ t('demo.call.back') }}</text>
 			</view>
 		</view>
@@ -39,10 +47,11 @@
 </template>
 
 <script setup>
-	import { computed, ref, watch } from 'vue'
+	import { computed, ref, provide, nextTick, watch } from 'vue'
 	import { onBackPress, onLoad, onUnload } from '@dcloudio/uni-app'
 	import { useLocale } from '@/uni_modules/easemob-uikit-uni/libs'
 	// #ifdef APP-ANDROID || APP-IOS
+	import AgoraCallIcon from '@/uni_modules/em-callkit-app-x/components/agora-call-icon/agora-call-icon.uvue'
 	import EmCallStage from '@/uni_modules/em-callkit-app-x/components/em-call-stage/em-call-stage.uvue'
 	// #endif
 
@@ -83,57 +92,84 @@
 	const view = ref<Record<string, any>>(emptyView())
 	const failure = ref('')
 	const safeTop = ref(0)
+	let pageId = ''
+	const shrinking = ref(false)
+	const topInset = ref(0)
+	provide('windowInfo', () => view.value.windowSession)
+	const minimizeStyle = computed(() => ({
+		top: (view.value.groupMode ? topInset.value + 4 : (topInset.value || safeTop.value) + 6) + 'px'
+	}))
+	function minimize(): void {
+		if (view.value.canMinimize && !ending.value && !shrinking.value) {
+			uni.$emit('em-callkit:window', { type: 'minimize', pageId, callId: pageCallId.value })
+		}
+	}
 	const pageCallId = ref('')
 	const closing = ref(false)
 	const ending = ref(false)
 	const closedReported = ref(false)
 	let readyTimer: ReturnType<typeof setTimeout> | null = null
 
-	const theme = {
+	const theme = computed(() => view.value.theme || {
 		backgroundColor: '#0b0b0f',
 		textColor: '#ffffff',
 		mutedTextColor: 'rgba(255, 255, 255, 0.72)',
 		accentColor: '#4d7cfe',
 		dangerColor: '#ff3b30',
 		placeholderBackgroundColor: '#1b1e25'
-	}
+	})
+	watch(() => theme.value.surfaceAppearance || theme.value.appearance, appearance => {
+		if (!appearance || closing.value) return
+		uni.setNavigationBarColor({
+			frontColor: appearance === 'light' ? '#000000' : '#ffffff',
+			backgroundColor: theme.value.backgroundColor
+		})
+	})
 	const stageStyle = computed(() => {
-		// #ifdef APP-IOS
-		// 群视频标题栏已在 CallKit 内部预留顶部安全区。
-		if (view.value.groupMode && view.value.mediaType === 'video') {
-			return { paddingTop: '0px' }
-		}
-		// #endif
-		return { paddingTop: safeTop.value + 'px' }
+		return { paddingTop: (view.value.groupMode ? 0 : safeTop.value) + 'px' }
 	})
 
 	function handleView(next: any): void {
 		if (closing.value || !next || typeof next !== 'object') return
-		if (pageCallId.value) {
-			if (next.callId && next.callId !== pageCallId.value) return
-			if (next.visible && next.callId !== pageCallId.value) return
-		} else if (next.visible) {
-			if (typeof next.callId !== 'string' || !next.callId) return
-			pageCallId.value = next.callId
+		if (next.pageId !== pageId) return
+		if (next.expired) return finish()
+		if (pageCallId.value && next.callId && next.callId !== pageCallId.value) return
+		if (next.collapse && pageCallId.value && next.callId === pageCallId.value) {
+			if (shrinking.value) return
+			const { collapseId, callId } = next
+			shrinking.value = true
+			nextTick(() => {
+				if (closing.value || !shrinking.value) return
+				uni.navigateBack({
+					fail: () => uni.$emit('em-callkit:window', { type: 'cancel-collapse', collapseId, pageId, callId })
+				})
+			})
+			return
 		}
-		view.value = next
-		if (next.visible) {
-			failure.value = ''
-			clearReadyTimer()
-		} else if (pageCallId.value) {
+		// 由宿主确认本次收起已取消，避免旧导航的失败回调打断下一次收起。
+		shrinking.value = false
+		if (!pageCallId.value && next.visible && next.callId) pageCallId.value = next.callId
+		if (!next.visible) {
+			view.value = next
 			finish()
+			return
 		}
+		if (!pageCallId.value || next.callId !== pageCallId.value) return
+		if (next.endResetId && next.endResetId !== view.value.endResetId) ending.value = false
+		view.value = next
+		failure.value = ''
+		clearReadyTimer()
 	}
 
 	function sendAction(type: string, payload: Record<string, any> = {}): void {
 		if (type === 'ready') {
-			if (!closing.value) (uni as any).$emit(ACTION_EVENT, { type })
+			if (!closing.value) (uni as any).$emit(ACTION_EVENT, { type, pageId })
 			return
 		}
 		if (!pageCallId.value || (payload.callId && payload.callId !== pageCallId.value)) return
 		if (type !== 'closed' && (closing.value || ending.value)) return
 		if (type === 'refuse' || type === 'hangup' || type === 'back') ending.value = true
-		;(uni as any).$emit(ACTION_EVENT, { ...payload, type, callId: pageCallId.value })
+		;(uni as any).$emit(ACTION_EVENT, { ...payload, type, pageId, callId: pageCallId.value })
 	}
 
 	function endCall(type: string, payload: Record<string, any> = {}): void {
@@ -156,6 +192,14 @@
 
 	function onAccept(payload: any): void {
 		sendAction('accept', payload || {})
+	}
+
+	function onJoinFailed(payload: any): void {
+		if (!payload?.callId || payload.callId !== pageCallId.value || closing.value || ending.value ||
+			!view.value.visible || !view.value.shouldJoin) return
+		const key = payload.category === 'permission' ? 'demo.call.permissionFailed' : 'demo.call.mediaFailed'
+		uni.showToast({ title: t(key), icon: 'none' })
+		endCall('hangup', { callId: payload.callId })
 	}
 
 	function onRefuse(payload: any): void {
@@ -203,39 +247,48 @@
 		if (closing.value) return
 		closing.value = true
 		clearReadyTimer()
-		reportClosed()
-		uni.navigateBack()
+		uni.navigateBack({
+			fail: () => {
+				closing.value = false
+				view.value = emptyView()
+				failure.value = t('demo.call.openFailed')
+			}
+		})
 	}
 
 	function goBack(): void {
 		finish()
 	}
 
-	watch(() => view.value.visible, (next) => {
-		if (!next) finish()
-	})
-
-	onLoad(() => {
+	onLoad((options) => {
 		// #ifdef APP-ANDROID || APP-IOS
+		pageId = decodeURIComponent(String(options?.ckPage || ''))
 		try {
 			const info = uni.getWindowInfo()
-			safeTop.value = info.safeAreaInsets?.top ?? info.statusBarHeight ?? 0
+			topInset.value = info.safeAreaInsets?.top || 0
+			safeTop.value = topInset.value ? 0 : (info.statusBarHeight ?? 0)
 		} catch (error) {
 			safeTop.value = 0
 		}
 		;(uni as any).$on(VIEW_EVENT, handleView)
-		sendAction('ready')
 		readyTimer = setTimeout(() => {
 			if (!view.value.visible && !failure.value) {
 				failure.value = t('demo.call.noHostData')
 			}
 		}, 3000)
+		sendAction('ready')
 		// #endif
 	})
 
 	onBackPress(() => {
-		if (!view.value.visible) return false
-		endCall('back')
+		if (closing.value || shrinking.value || !view.value.visible) return false
+		if (view.value.invitePicker) {
+			sendAction('group-invite', { op: 'close' })
+			return true
+		}
+		if (view.value.accepting) return true
+		if (view.value.canMinimize && view.value.backToMinimize) minimize()
+		else endCall('back')
 		return true
 	})
 
@@ -250,6 +303,24 @@
 </script>
 
 <style>
+	.minimize {
+		z-index: 50;
+		position: absolute;
+		left: 12px;
+		width: 44px;
+		height: 44px;
+		align-items: center;
+		justify-content: center;
+	}
+	.minimize-disc {
+		width: 36px;
+		height: 36px;
+		border-radius: 18px;
+		background-color: rgba(48, 51, 60, 0.85);
+		align-items: center;
+		justify-content: center;
+	}
+
 	.page {
 		display: flex;
 		flex: 1;

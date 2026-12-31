@@ -2,7 +2,7 @@
   "id": "em-callkit-app-x",
   "name": "em-callkit-app-x",
   "displayName": "环信 CallKit SDK5（uni-app x Vapor）",
-  "version": "1.0.6",
+  "version": "1.1.2",
   "description": "环信 CallKit SDK5 音视频插件，仅支持 uni-app x 蒸汽模式 Vapor",
   "main": "index.ts",
   "types": "index.ts",
@@ -22,7 +22,7 @@
     "uni-app": ""
   },
   "dependencies": {
-    "@easemob-community/callkit-core-v5": "^0.1.0"
+    "@easemob-community/callkit-core-v5": "^0.2.1"
   },
   "peerDependencies": {
     "easemob-websdk": "^5.0.0"
@@ -39,11 +39,11 @@
           "app": {
             "android": {
               "minVersion": "21",
-              "extVersion": "1.0.6"
+              "extVersion": "1.1.2"
             },
             "ios": {
               "minVersion": "16",
-              "extVersion": "1.0.6"
+              "extVersion": "1.1.2"
             },
             "harmony": "x"
           },
@@ -58,8 +58,8 @@
         }
       },
       "cloud": {
-        "aliyun": "x",
         "tcb": "x",
+        "aliyun": "x",
         "alipay": "x"
       }
     }
@@ -84,8 +84,8 @@
     },
     "npmurl": "",
     "vapor": "√",
-    "darkmode": "x",
-    "i18n": "x",
+    "darkmode": "y",
+    "i18n": "y",
     "widescreen": "x"
   }
 }

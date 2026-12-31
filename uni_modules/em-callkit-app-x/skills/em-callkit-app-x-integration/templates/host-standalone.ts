@@ -3,12 +3,12 @@
  * （包含 ChatClient 初始化、Token 登录、通话页中继、自动导航与登出销毁）
  */
 import { CALL_TYPE } from '@easemob-community/callkit-core-v5'
-import { createCallKitHost } from '@/uni_modules/em-callkit-app-x'
+import { createCallKitHost } from '@/uni_modules/em-callkit-app-x/index'
 import type {
   CallKitHost,
   CreateCallKitHostOptions,
   ImConnectionChangeEvent
-} from '@/uni_modules/em-callkit-app-x'
+} from '@/uni_modules/em-callkit-app-x/index'
 
 export { CALL_TYPE }
 
@@ -30,7 +30,7 @@ export async function initAndLoginCallKit(options: CreateCallKitHostOptions): Pr
       options.onImConnectionChange?.(event)
     },
     onEvent: (event) => {
-      console.log('[CallKit][Event]', event.type, event.payload)
+      console.log('[CallKit][Event]', event.type)
       options.onEvent?.(event)
     }
   })

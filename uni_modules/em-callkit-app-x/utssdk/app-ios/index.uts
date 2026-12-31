@@ -1,0 +1,37 @@
+import { UTSiOS } from 'DCloudUTSFoundation'
+import { Thread } from 'Foundation'
+import { DispatchQueue } from 'Dispatch'
+import { UIView } from 'UIKit'
+import { setupVideoView, clearVideoView } from '@/uni_modules/em-agora-rtc-uts-x'
+
+let listener: ((payload: string) => void) | null = null
+
+@UTSJS.keepAlive
+export function setMiniWindowListener(callback: ((payload: string) => void) | null): void {
+  listener = callback
+}
+
+function runOnMainThread(action : () => void) {
+  if (Thread.isMainThread) {
+    action()
+  } else {
+    DispatchQueue.main.async(execute = () : void => {
+      action()
+    })
+  }
+}
+
+export function sendMiniWindow(raw: string): void {
+  runOnMainThread(() => {
+    EmMiniWindow.command(UTSiOS.getCurrentViewController(), raw,
+      (view: UIView | null, value: string): boolean => {
+        const uid = parseInt(value)
+        if (uid <= 0) return false
+        if (view == null) {
+          return clearVideoView(uid) == 0
+        }
+        return setupVideoView(view!, uid, 'hidden') == 0
+      },
+      (payload: string): void => { listener?.(payload) })
+  })
+}
